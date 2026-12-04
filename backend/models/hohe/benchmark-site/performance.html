@@ -1,0 +1,130 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Performance — Hohe Amharic STT</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><text y='26' font-size='26'>&#4661;</text></svg>">
+<link rel="stylesheet" href="/app.css">
+<link rel="stylesheet" href="/performance.css">
+</head>
+<body>
+
+<header class="bar">
+  <div class="brand">
+    <span class="glyph">ሆሄ</span>
+    <div>
+      <h1>Performance &amp; model options</h1>
+      <p class="sub" id="genLine">measured on this machine</p>
+    </div>
+  </div>
+  <div class="badges">
+    <a class="badge link" href="/">← Back to transcribing</a>
+  </div>
+</header>
+
+<main>
+  <nav class="toc" id="toc">
+    <a href="#summary">Summary</a>
+    <a href="#tiers">Quantized models</a>
+    <a href="#chart">Speed vs chunk length</a>
+    <a href="#knobs">The three speed knobs</a>
+    <a href="#cpu">CPU optimisations</a>
+    <a href="#hardware">Recommended hardware</a>
+    <a href="#fidelity">Numerical fidelity</a>
+    <a href="#method">How this was measured</a>
+  </nav>
+
+  <section class="panel" id="summary">
+    <h2>Summary</h2>
+    <div class="callout" id="pick"></div>
+    <div class="stats" id="headline"></div>
+    <p class="fine" id="machineLine"></p>
+  </section>
+
+  <section class="panel" id="tiers">
+    <h2>Quantized models</h2>
+    <p class="lead">
+      The acoustic model is a 606-million-parameter Wav2Vec2-BERT CTC network. Every
+      tier below is the <em>same</em> network — they differ only in how the weights are
+      stored and computed. Each was built, loaded and measured; none is theoretical.
+    </p>
+    <div class="tablewrap">
+      <table id="tierTable">
+        <thead></thead>
+        <tbody></tbody>
+      </table>
+    </div>
+    <p class="fine" id="tierFine"></p>
+    <div class="cards" id="tierCards"></div>
+  </section>
+
+  <section class="panel" id="chart">
+    <h2>Speed vs chunk length</h2>
+    <p class="lead">
+      Self-attention costs O(T²), so a longer chunk is more expensive <em>per second of
+      audio</em>, not just in total. This is the largest single speed control in the app.
+    </p>
+    <div id="chartHost"></div>
+    <p class="fine">
+      Bars show seconds of audio processed per second of compute. The dashed line is
+      real time — anything above it keeps up with live speech.
+    </p>
+  </section>
+
+  <section class="panel" id="knobs">
+    <h2>The three speed knobs</h2>
+    <div class="cards" id="knobCards"></div>
+  </section>
+
+  <section class="panel" id="cpu">
+    <h2>CPU optimisations applied</h2>
+    <ul class="ticks" id="cpuList"></ul>
+    <h3>What was tried and rejected</h3>
+    <ul class="crosses" id="rejectList"></ul>
+  </section>
+
+  <section class="panel" id="hardware">
+    <h2>Recommended hardware</h2>
+    <div class="cards hw" id="hwCards"></div>
+    <p class="fine">
+      This tool is CPU-only by design, so that it runs on any Windows machine without
+      drivers or a GPU.
+    </p>
+  </section>
+
+  <section class="panel" id="fidelity">
+    <h2>Numerical fidelity</h2>
+    <p class="lead">
+      Two conversions sit between the published PyTorch checkpoint and what this app
+      runs: a hand-written NumPy front end, and the ONNX export plus quantization.
+      Both were checked against the originals rather than assumed correct.
+    </p>
+    <h3>Front end vs HuggingFace</h3>
+    <p class="fine" id="feLine"></p>
+    <h3>Each ONNX tier vs the PyTorch checkpoint</h3>
+    <div class="tablewrap">
+      <table id="parityTable"><thead></thead><tbody></tbody></table>
+    </div>
+    <p class="fine" id="parityNote"></p>
+  </section>
+
+  <section class="panel" id="method">
+    <h2>How this was measured</h2>
+    <div id="methodBody"></div>
+  </section>
+
+  <section class="panel err" id="errPanel" hidden>
+    <strong>Could not load the measurements</strong>
+    <p id="errMsg"></p>
+  </section>
+</main>
+
+<footer>
+  <span>All figures measured locally. Nothing here was fetched from the internet.</span>
+</footer>
+
+<script src="/performance.js"></script>
+</body>
+</html>

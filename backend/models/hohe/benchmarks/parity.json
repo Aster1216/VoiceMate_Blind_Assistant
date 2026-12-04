@@ -1,0 +1,34 @@
+{
+ "note": "Each ONNX tier vs the original PyTorch checkpoint, on identical random inputs. fp32 must be numerically equivalent; int8 is allowed real error, judged on frame argmax (what greedy CTC reads) and posterior KL, not raw logit distance.",
+ "lengths_frames": [
+  50,
+  250
+ ],
+ "tiers": {
+  "fp32": {
+   "max_abs_logit_diff": 0.001,
+   "argmax_agreement": 1.0,
+   "mean_kl": 0.0
+  },
+  "int8": {
+   "max_abs_logit_diff": 11.7729,
+   "argmax_agreement": 0.976,
+   "mean_kl": 0.08281
+  },
+  "int8-fast": {
+   "max_abs_logit_diff": 8.7869,
+   "argmax_agreement": 0.976,
+   "mean_kl": 0.13153
+  },
+  "int8-mixed": {
+   "max_abs_logit_diff": 11.8081,
+   "argmax_agreement": 0.976,
+   "mean_kl": 0.08314
+  }
+ },
+ "frontend": {
+  "note": "server/features.py vs HuggingFace SeamlessM4TFeatureExtractor",
+  "max_abs_diff_raw_fbank": 9.537e-07,
+  "max_abs_diff_model_input": 1.073e-05
+ }
+}

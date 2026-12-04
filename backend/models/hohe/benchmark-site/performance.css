@@ -1,0 +1,101 @@
+/* Performance page — extends app.css, no external assets. */
+
+main { max-width: 940px; }
+
+.badge.link { text-decoration: none; color: var(--accent); }
+.badge.link:hover { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+
+.toc {
+  display: flex; flex-wrap: wrap; gap: 6px;
+  margin-bottom: 16px;
+}
+.toc a {
+  font-size: 12.5px; text-decoration: none; color: var(--ink-2);
+  border: 1px solid var(--line); background: var(--panel);
+  padding: 5px 11px; border-radius: 999px;
+}
+.toc a:hover { color: var(--accent); border-color: var(--accent); }
+
+.panel h2 { font-size: 16px; margin: 0 0 6px; letter-spacing: -.1px; }
+.panel h3 { font-size: 13.5px; margin: 20px 0 6px; color: var(--ink-2); font-weight: 600; }
+.lead { margin: 0 0 16px; color: var(--ink-2); font-size: 14px; max-width: 72ch; }
+.fine { margin: 12px 0 0; color: var(--ink-2); font-size: 12.5px; max-width: 78ch; }
+.fine code { font-size: 11.5px; }
+
+.callout {
+  border-left: 3px solid var(--accent); padding: 10px 0 10px 14px;
+  margin: 0 0 18px; font-size: 14.5px;
+}
+.callout b { color: var(--accent); }
+
+/* ------------------------------------------------------------------ table */
+
+.tablewrap { overflow-x: auto; }
+table { border-collapse: collapse; width: 100%; font-size: 13.5px; }
+th, td { padding: 9px 12px; text-align: right; white-space: nowrap; }
+th:first-child, td:first-child { text-align: left; }
+thead th {
+  font-weight: 600; font-size: 12px; color: var(--ink-2);
+  border-bottom: 1px solid var(--line); text-transform: none;
+}
+thead th.group { text-align: center; border-bottom: 0; padding-bottom: 2px; }
+tbody tr { border-bottom: 1px solid var(--line); }
+tbody tr:last-child { border-bottom: 0; }
+tbody tr.best { background: color-mix(in srgb, var(--accent) 7%, transparent); }
+td.num { font-variant-numeric: tabular-nums; }
+td .tierkey { font-family: ui-monospace, "Cascadia Mono", Consolas, monospace; font-size: 12.5px; }
+td .pill {
+  display: inline-block; margin-left: 7px; font-size: 10.5px; padding: 1px 7px;
+  border-radius: 999px; background: var(--accent); color: var(--accent-ink); vertical-align: 1px;
+}
+.delta-good { color: var(--ok); }
+.delta-warn { color: var(--warn); }
+
+/* ------------------------------------------------------------------ cards */
+
+.cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; margin-top: 16px; }
+.card {
+  border: 1px solid var(--line); border-radius: 10px; padding: 14px;
+  background: color-mix(in srgb, var(--ink) 2%, transparent);
+}
+.card h4 { margin: 0 0 6px; font-size: 13.5px; }
+.card p { margin: 0 0 8px; font-size: 13px; color: var(--ink-2); line-height: 1.55; }
+.card p:last-child { margin-bottom: 0; }
+.card .tag { font-size: 11px; color: var(--ink-2); text-transform: uppercase; letter-spacing: .04em; }
+.cards.hw .card.pickme { border-color: var(--accent); }
+.card dl { margin: 0; display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 12.5px; }
+.card dt { color: var(--ink-2); }
+.card dd { margin: 0; }
+
+/* ------------------------------------------------------------------ chart */
+
+#chartHost { overflow-x: auto; }
+svg .grid { stroke: var(--line); stroke-width: 1; }
+svg .rt { stroke: var(--warn); stroke-width: 1.5; stroke-dasharray: 5 4; }
+svg .lbl { fill: var(--ink-2); font-size: 11px; }
+svg .val { fill: var(--ink); font-size: 10.5px; font-variant-numeric: tabular-nums; }
+svg .bar-int8 { fill: var(--accent); }
+svg .bar-fp32 { fill: color-mix(in srgb, var(--ink) 40%, transparent); }
+
+/* ------------------------------------------------------------------ lists */
+
+.ticks, .crosses { margin: 0; padding: 0; list-style: none; }
+.ticks li, .crosses li {
+  position: relative; padding-left: 26px; margin-bottom: 11px;
+  font-size: 13.5px; line-height: 1.55; max-width: 82ch;
+}
+.ticks li::before {
+  content: "✓"; position: absolute; left: 0; top: 0; color: var(--ok); font-weight: 700;
+}
+.crosses li::before {
+  content: "✕"; position: absolute; left: 0; top: 0; color: var(--err); font-weight: 700;
+}
+.ticks b, .crosses b { font-weight: 600; }
+.ticks li span, .crosses li span { color: var(--ink-2); }
+
+#methodBody p { font-size: 13.5px; color: var(--ink-2); line-height: 1.6; max-width: 80ch; }
+#methodBody p b { color: var(--ink); }
+
+@media (max-width: 560px) {
+  th, td { padding: 8px 8px; font-size: 12.5px; }
+}

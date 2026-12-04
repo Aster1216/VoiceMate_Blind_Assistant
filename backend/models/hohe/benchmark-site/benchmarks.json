@@ -1,0 +1,238 @@
+{
+ "generated": "2026-09-21",
+ "parity": {
+  "note": "Each ONNX tier vs the original PyTorch checkpoint, on identical random inputs. fp32 must be numerically equivalent; int8 is allowed real error, judged on frame argmax (what greedy CTC reads) and posterior KL, not raw logit distance.",
+  "lengths_frames": [
+   50,
+   250
+  ],
+  "tiers": {
+   "fp32": {
+    "max_abs_logit_diff": 0.001,
+    "argmax_agreement": 1.0,
+    "mean_kl": 0.0
+   },
+   "int8": {
+    "max_abs_logit_diff": 11.7729,
+    "argmax_agreement": 0.976,
+    "mean_kl": 0.08281
+   },
+   "int8-fast": {
+    "max_abs_logit_diff": 8.7869,
+    "argmax_agreement": 0.976,
+    "mean_kl": 0.13153
+   },
+   "int8-mixed": {
+    "max_abs_logit_diff": 11.8081,
+    "argmax_agreement": 0.976,
+    "mean_kl": 0.08314
+   }
+  },
+  "frontend": {
+   "note": "server/features.py vs HuggingFace SeamlessM4TFeatureExtractor",
+   "max_abs_diff_raw_fbank": 9.537e-07,
+   "max_abs_diff_model_input": 1.073e-05
+  }
+ },
+ "machine": {
+  "cpu": "Intel Core i5-8350U (4C/8T, AVX2, no VNNI)",
+  "cpu_count": 8,
+  "threads_used": 4,
+  "notes": [
+   "4 physical cores, 8 logical. ONNX Runtime is given 4 intra-op threads: SMT siblings share one FMA pipeline, so hyper-threading does not help dense GEMM.",
+   "AVX2 is available; AVX-512 and VNNI are not. Without VNNI, int8 GEMM lowers onto VPMADDUBSW, which saturates at int16 -- that is why the shipped int8 tier uses 7-bit weight range (reduce_range) rather than the full 8 bits.",
+   "This is a 15 W ultrabook part. Under sustained load it drops from its 3.6 GHz turbo toward its 1.7 GHz base clock."
+  ]
+ },
+ "method": {
+  "throughput": "Each tier is measured in rounds, rotating the tier order every round, and the reported figure is the best of all rounds. Sequential measurement on this CPU is invalid: thermal throttling made one tier look 43% slower than an identical one. Worst observed round-to-round spread on the same tier and input: 3.75x.",
+  "accuracy": "corpus CER/WER after Ge'ez normalisation (homophones folded, tags stripped, punctuation dropped)",
+  "eval_set": {
+   "source": "google/fleurs am_et test",
+   "clips": 24,
+   "audio_minutes": 5.8,
+   "selection": "shortest-first within an audio budget"
+  },
+  "reference": {
+   "fleurs_greedy_cer": 0.0628,
+   "fleurs_greedy_wer": 0.1786
+  }
+ },
+ "tiers": [
+  {
+   "key": "int8",
+   "label": "Fast (int8)",
+   "what": "Attention and feed-forward weights quantized to 8-bit integers with per-channel scales and 7-bit range. Convolutions stay fp32.",
+   "when": "The default. Use this unless you have a reason not to.",
+   "size_mb": 878.0,
+   "load_seconds": 2.7,
+   "throughput": [
+    {
+     "audio_seconds": 2.0,
+     "best_seconds": 0.82,
+     "best_rtf": 2.43
+    },
+    {
+     "audio_seconds": 10.0,
+     "best_seconds": 5.78,
+     "best_rtf": 1.73
+    },
+    {
+     "audio_seconds": 22.0,
+     "best_seconds": 18.01,
+     "best_rtf": 1.22
+    }
+   ],
+   "accuracy": {
+    "cer": 0.06625,
+    "wer": 0.21094,
+    "mean_clip_cer": 0.06059,
+    "cer_vs_fp32": 0.00725,
+    "wer_vs_fp32": 0.02317,
+    "exact_match_vs_fp32": 0.8333,
+    "eval_rtf": 1.198
+   }
+  },
+  {
+   "key": "int8-fast",
+   "label": "Fast, per-tensor (int8)",
+   "what": "Same layers quantized, but one scale per tensor instead of one per output channel, using the full 8-bit range.",
+   "when": "Built to test whether cheaper scales buy speed on this CPU. They do not.",
+   "size_mb": 877.0,
+   "load_seconds": 2.4,
+   "throughput": [
+    {
+     "audio_seconds": 2.0,
+     "best_seconds": 0.81,
+     "best_rtf": 2.46
+    },
+    {
+     "audio_seconds": 10.0,
+     "best_seconds": 5.81,
+     "best_rtf": 1.72
+    },
+    {
+     "audio_seconds": 22.0,
+     "best_seconds": 18.81,
+     "best_rtf": 1.17
+    }
+   ],
+   "accuracy": {
+    "cer": 0.06418,
+    "wer": 0.20703,
+    "mean_clip_cer": 0.05938,
+    "cer_vs_fp32": 0.00829,
+    "wer_vs_fp32": 0.03475,
+    "exact_match_vs_fp32": 0.7083,
+    "eval_rtf": 1.285
+   }
+  },
+  {
+   "key": "int8-mixed",
+   "label": "Fast, fp32 head (int8)",
+   "what": "As int8, but the final CTC projection is left at full precision.",
+   "when": "Built to test whether protecting the output layer helps accuracy.",
+   "size_mb": 880.0,
+   "load_seconds": 3.0,
+   "throughput": [
+    {
+     "audio_seconds": 2.0,
+     "best_seconds": 1.11,
+     "best_rtf": 1.79
+    },
+    {
+     "audio_seconds": 10.0,
+     "best_seconds": 5.76,
+     "best_rtf": 1.74
+    },
+    {
+     "audio_seconds": 22.0,
+     "best_seconds": 17.77,
+     "best_rtf": 1.24
+    }
+   ],
+   "accuracy": {
+    "cer": 0.06625,
+    "wer": 0.21094,
+    "mean_clip_cer": 0.06059,
+    "cer_vs_fp32": 0.00725,
+    "wer_vs_fp32": 0.02317,
+    "exact_match_vs_fp32": 0.8333,
+    "eval_rtf": 1.372
+   }
+  },
+  {
+   "key": "fp32",
+   "label": "Accurate (fp32)",
+   "what": "The model exactly as exported from PyTorch. Every weight is a 32-bit float.",
+   "when": "When accuracy matters more than time, or you are checking whether quantization hurt a particular recording.",
+   "caveat": "At 22 s chunks this tier stopped being compute-bound on a 16 GB machine and started paging: 2.4 GB of weights plus the O(T^2) attention buffers for 1100 frames. Its 22 s figure is therefore not reported. Use shorter chunks with fp32, or use int8.",
+   "size_mb": 2425.0,
+   "load_seconds": 6.7,
+   "throughput": [
+    {
+     "audio_seconds": 2.0,
+     "best_seconds": 1.56,
+     "best_rtf": 1.28
+    },
+    {
+     "audio_seconds": 10.0,
+     "best_seconds": 10.33,
+     "best_rtf": 0.97
+    }
+   ],
+   "accuracy": {
+    "cer": 0.06522,
+    "wer": 0.21094,
+    "mean_clip_cer": 0.0599,
+    "cer_vs_fp32": 0.0,
+    "wer_vs_fp32": 0.0,
+    "exact_match_vs_fp32": 1.0,
+    "eval_rtf": 1.098
+   }
+  }
+ ],
+ "knobs": [
+  {
+   "name": "Chunk length",
+   "what": "Longest continuous run of speech sent to the model in one forward pass.",
+   "why": "Conformer self-attention is O(T^2), so compute per second of audio rises linearly with chunk length. Measured on this machine, seconds-of-compute per second-of-audio fits 0.40 + 0.019 x T almost exactly.",
+   "effect": "22 s chunks run at about 1.2x real time; 10 s chunks at about 1.7x; 2 s at about 2.4x.",
+   "tradeoff": "Shorter chunks give the model less context. The voice detector cuts on silence first, so this only applies to speech that runs longer than the limit."
+  },
+  {
+   "name": "Decoder",
+   "what": "Greedy CTC, or prefix beam search.",
+   "why": "Greedy picks the best token per frame. Beam search sums the probability of every alignment that collapses to the same text.",
+   "effect": "Beam search costs decode time only -- the acoustic model runs once either way.",
+   "tradeoff": "Small gains on hesitant or noisy speech; usually identical output on clean speech."
+  },
+  {
+   "name": "Skip silence (VAD)",
+   "what": "An energy detector that finds speech and skips the rest.",
+   "why": "Non-speech costs the same as speech to run through the model.",
+   "effect": "On recordings with pauses this is the single biggest saving -- silence is simply never processed.",
+   "tradeoff": "Turn it off if a recording is continuous speech with no pauses, or if you suspect very quiet speech is being missed."
+  }
+ ],
+ "hardware": {
+  "minimum": {
+   "cpu": "Any x86-64 CPU with AVX2 (Intel Haswell 2013+ / AMD Excavator 2015+)",
+   "ram": "4 GB for the int8 tier",
+   "disk": "1 GB for the int8 tier, 3.5 GB if you also keep fp32",
+   "note": "Without AVX2, ONNX Runtime falls back to scalar kernels and this will be several times slower."
+  },
+  "recommended": {
+   "cpu": "4 or more physical cores with AVX2; a desktop or H-series part rather than a 15 W U-series laptop chip",
+   "ram": "8 GB (16 GB if you use the fp32 tier)",
+   "disk": "SSD -- the int8 model is 878 MB and is read at startup",
+   "note": "Sustained clock matters more than peak turbo. A cooled desktop holds its speed; this laptop loses up to 3x under sustained load."
+  },
+  "best": {
+   "cpu": "A CPU with AVX-512 VNNI (Intel Ice Lake 2019+ / AMD Zen 4 2022+)",
+   "ram": "16 GB",
+   "disk": "SSD",
+   "note": "VNNI executes int8 dot products in one instruction instead of the saturating AVX2 sequence. Expect a further sizeable int8 speed-up, and the full 8-bit weight range becomes safe to use."
+  }
+ }
+}
