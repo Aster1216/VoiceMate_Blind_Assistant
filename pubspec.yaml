@@ -1,0 +1,28 @@
+name: voicemate
+description: Bilingual Amharic-English voice-first Telegram accessibility app.
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+  flutter_secure_storage: ^11.2.0
+  handy_tdlib_next: ^2.3.16
+  http: ^1.6.0
+  intl: any
+  path_provider: ^2.1.6
+  record: ^7.2.0
+  speech_to_text: ^7.5.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
