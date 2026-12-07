@@ -7,7 +7,7 @@ import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 
 class LocalSpeechApi {
-  LocalSpeechApi({this.baseUrl = 'http://10.144.17.110:8000'});
+  LocalSpeechApi({this.baseUrl = 'http://172.26.239.110:8000'});
 
   final String baseUrl;
   final AudioRecorder _recorder = AudioRecorder();

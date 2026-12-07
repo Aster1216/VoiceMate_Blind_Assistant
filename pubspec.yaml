@@ -7,11 +7,13 @@ environment:
   sdk: '>=3.4.0 <4.0.0'
 
 dependencies:
+  audioplayers: ^6.8.1
   flutter:
     sdk: flutter
   flutter_localizations:
     sdk: flutter
   flutter_secure_storage: ^11.2.0
+  flutter_tts: ^4.2.5
   handy_tdlib_next: ^2.3.16
   http: ^1.6.0
   intl: any

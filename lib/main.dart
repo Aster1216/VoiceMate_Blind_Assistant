@@ -12,6 +12,13 @@ Future<void> main() async {
 
     await TdPlugin.initialize();
 
+    // Reduce unnecessary TDLib logs in the terminal.
+    TdPlugin.instance.tdExecute(
+      '{"@type":"setLogVerbosityLevel","new_verbosity_level":0}',
+    );
+
+    debugPrint('VOICEMATE TDLib: Logging verbosity reduced.');
+
     final clientId = TdPlugin.instance.tdCreateClientId();
 
     debugPrint('VOICEMATE TDLib: Native library loaded successfully.');

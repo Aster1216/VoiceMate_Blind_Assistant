@@ -1,3 +1,4 @@
+
 import 'dart:async';
 
 import 'package:flutter/material.dart';
@@ -8,6 +9,7 @@ import '../commands/application/command_processor.dart';
 import '../commands/domain/voice_command.dart';
 import '../speech/data/amharic_speech_api.dart';
 import '../telegram/data/tdlib_service.dart';
+import '../telegram/presentation/telegram_chat_screen.dart';
 import '../telegram/presentation/telegram_login_screen.dart';
 
 class HomeScreen extends StatefulWidget {
@@ -28,15 +30,20 @@ class _HomeScreenState extends State<HomeScreen> {
   final SpeechToText _speech = SpeechToText();
   final AmharicSpeechApi _amharicSpeechApi = AmharicSpeechApi();
   final CommandProcessor _commandProcessor = CommandProcessor();
-
-  // Shared Telegram service used by the login screen.
   final TdlibService _telegramService = TdlibService();
+
+  StreamSubscription<TdlibAuthStep>? _telegramStatusSubscription;
+  StreamSubscription<List<TelegramChat>>? _telegramChatsSubscription;
+
+  List<TelegramChat> _telegramChats = [];
 
   bool _speechAvailable = false;
   bool _isListening = false;
   bool _isInitializing = false;
   bool _isProcessingResult = false;
   bool _usingAmharicBackend = false;
+  bool _telegramConnected = false;
+  bool _telegramStarting = false;
 
   String _recognizedText = '';
   String _statusMessage = '';
@@ -47,10 +54,56 @@ class _HomeScreenState extends State<HomeScreen> {
   bool get _am => widget.language == AppLanguage.amharic;
 
   @override
+  void initState() {
+    super.initState();
+
+    _telegramConnected =
+        _telegramService.currentAuthStep == TdlibAuthStep.ready;
+    _telegramChats = _telegramService.currentChats;
+
+    _telegramChatsSubscription = _telegramService.chatsStream.listen((chats) {
+      if (!mounted) return;
+      setState(() {
+        _telegramChats = chats;
+      });
+    });
+
+    _telegramStatusSubscription =
+        _telegramService.authStepStream.listen((step) {
+      if (!mounted) return;
+
+      setState(() {
+        _telegramConnected = step == TdlibAuthStep.ready;
+        _telegramStarting = step == TdlibAuthStep.initializing;
+
+        if (_telegramConnected) {
+          _telegramChats = _telegramService.currentChats;
+        } else if (step != TdlibAuthStep.initializing) {
+          _telegramChats = [];
+        }
+      });
+    });
+
+    _telegramStarting = true;
+    unawaited(_initializeTelegram());
+  }
+
+  Future<void> _initializeTelegram() async {
+    try {
+      await _telegramService.start();
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _telegramStarting = false;
+        _telegramConnected = false;
+        _statusMessage = 'Telegram initialization failed: $error';
+      });
+    }
+  }
+
+  @override
   Widget build(BuildContext context) {
-    final title = _am
-        ? 'ወደ VoiceMate እንኳን በደህና መጡ'
-        : 'Welcome to VoiceMate';
+    final title = _am ? 'ወደ VoiceMate እንኳን በደህና መጡ' : 'Welcome to VoiceMate';
 
     final intro = _am
         ? 'በድምፅዎ ቴሌግራምን ለመጠቀም የሚያግዝ መተግበሪያ'
@@ -109,14 +162,15 @@ class _HomeScreenState extends State<HomeScreen> {
                   textAlign: TextAlign.center,
                   style: Theme.of(context).textTheme.titleMedium,
                 ),
-
-                // Connect Telegram button.
                 const SizedBox(height: 24),
                 SizedBox(
                   width: double.infinity,
                   height: 54,
                   child: OutlinedButton.icon(
-                    onPressed: (_isListening || _isInitializing)
+                    onPressed: (_isListening ||
+                            _isInitializing ||
+                            _telegramConnected ||
+                            _telegramStarting)
                         ? null
                         : () {
                             Navigator.of(context).push(
@@ -128,30 +182,39 @@ class _HomeScreenState extends State<HomeScreen> {
                               ),
                             );
                           },
-                    icon: const Icon(Icons.send),
+                    icon: Icon(
+                      _telegramConnected ? Icons.check_circle : Icons.send,
+                      color: _telegramConnected ? Colors.green : null,
+                    ),
                     label: Text(
-                      _am ? 'ቴሌግራምን አገናኝ' : 'Connect Telegram',
+                      _telegramConnected
+                          ? (_am ? 'ቴሌግራም ተገናኝቷል' : 'Telegram Connected')
+                          : _telegramStarting
+                              ? (_am
+                                  ? 'ቴሌግራምን በማገናኘት ላይ...'
+                                  : 'Connecting to Telegram...')
+                              : (_am ? 'ቴሌግራምን አገናኝ' : 'Connect Telegram'),
                       style: const TextStyle(fontSize: 17),
                     ),
                   ),
                 ),
-
+                if (_telegramConnected) ...[
+                  const SizedBox(height: 16),
+                  _buildTelegramChatsSection(),
+                ],
                 const SizedBox(height: 24),
                 SizedBox(
                   width: double.infinity,
                   height: 76,
                   child: FilledButton.icon(
-                    onPressed:
-                        _isInitializing ? null : _toggleListening,
+                    onPressed: _isInitializing ? null : _toggleListening,
                     icon: Icon(
                       _isListening ? Icons.stop : Icons.mic,
                       size: 30,
                     ),
                     label: Text(
                       _isInitializing
-                          ? (_am
-                              ? 'በመዘጋጀት ላይ...'
-                              : 'Initializing...')
+                          ? (_am ? 'በመዘጋጀት ላይ...' : 'Initializing...')
                           : micLabel,
                       style: const TextStyle(fontSize: 20),
                     ),
@@ -171,24 +234,19 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const SizedBox(height: 16),
-
-                // Recognized speech.
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(16),
                   decoration: BoxDecoration(
-                    color: Theme.of(context)
-                        .colorScheme
-                        .surfaceContainerHighest,
+                    color:
+                        Theme.of(context).colorScheme.surfaceContainerHighest,
                     borderRadius: BorderRadius.circular(12),
                   ),
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       Text(
-                        _am
-                            ? 'የታወቀው ንግግር:'
-                            : 'Recognized speech:',
+                        _am ? 'የታወቀው ንግግር:' : 'Recognized speech:',
                         style: Theme.of(context).textTheme.titleMedium,
                       ),
                       const SizedBox(height: 12),
@@ -204,8 +262,6 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                 ),
                 const SizedBox(height: 20),
-
-                // Speech engine diagnostic.
                 Container(
                   width: double.infinity,
                   padding: const EdgeInsets.all(16),
@@ -248,7 +304,251 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  // Start or stop the correct speech engine.
+  Widget _buildTelegramChatsSection() {
+    final title = _am ? 'የቴሌግራም ውይይቶች' : 'Your Telegram chats';
+    final emptyText =
+        _am ? 'ውይይቶች በመጫን ላይ ናቸው...' : 'Loading your conversations...';
+
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(16),
+      decoration: BoxDecoration(
+        border: Border.all(
+          color: Theme.of(context).colorScheme.outlineVariant,
+        ),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '$title (${_telegramChats.length})',
+                  style: Theme.of(context).textTheme.titleMedium,
+                ),
+              ),
+              IconButton(
+                tooltip: _am ? 'አድስ' : 'Refresh chats',
+                onPressed: _telegramConnected
+                    ? () => _telegramService.refreshChats()
+                    : null,
+                icon: const Icon(Icons.refresh),
+              ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          if (_telegramChats.isEmpty)
+            Padding(
+              padding: const EdgeInsets.symmetric(vertical: 12),
+              child: Row(
+                children: [
+                  const SizedBox(
+                    width: 18,
+                    height: 18,
+                    child: CircularProgressIndicator(strokeWidth: 2),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Text(
+                      emptyText,
+                      style: Theme.of(context).textTheme.bodyMedium,
+                    ),
+                  ),
+                ],
+              ),
+            )
+          else
+            ..._telegramChats.take(30).map((chat) {
+              final subtitle = chat.lastMessageText.isNotEmpty
+                  ? chat.lastMessageText
+                  : (_am ? 'የቅርብ ጊዜ መልዕክት የለም' : 'No recent message');
+
+              final chatType = chat.rawData['type'];
+              final isGroup =
+                  chatType is Map && chatType['@type'] == 'chatTypeGroup';
+
+              return Column(
+                children: [
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: CircleAvatar(
+                      child: Icon(
+                        isGroup ? Icons.groups : Icons.person,
+                      ),
+                    ),
+                    onTap: () => _openChat(chat),
+                    title: Text(
+                      chat.title,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    subtitle: Text(
+                      subtitle,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                    trailing: chat.unreadCount > 0
+                        ? CircleAvatar(
+                            radius: 12,
+                            child: Text(
+                              chat.unreadCount > 99
+                                  ? '99+'
+                                  : '${chat.unreadCount}',
+                              style: const TextStyle(fontSize: 10),
+                            ),
+                          )
+                        : null,
+                  ),
+                  const Divider(height: 1),
+                ],
+              );
+            }),
+          if (_telegramChats.length > 30)
+            Padding(
+              padding: const EdgeInsets.only(top: 8),
+              child: Text(
+                _am
+                    ? 'የመጀመሪያዎቹ 30 ውይይቶች ብቻ ታይተዋል።'
+                    : 'Showing the first 30 conversations.',
+                style: Theme.of(context).textTheme.bodySmall,
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  void _openChat(
+    TelegramChat chat, {
+    bool autoRead = false,
+    bool readLatestOnly = false,
+  }) {
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => TelegramChatScreen(
+          chat: chat,
+          service: _telegramService,
+          language: widget.language,
+          autoReadOnOpen: autoRead,
+          readLatestOnly: readLatestOnly,
+        ),
+      ),
+    );
+  }
+
+  Future<TelegramChat?> _chooseChat({
+    required List<TelegramChat> chats,
+    required String title,
+  }) {
+    return showDialog<TelegramChat>(
+      context: context,
+      builder: (dialogContext) {
+        return AlertDialog(
+          title: Text(title),
+          content: SizedBox(
+            width: double.maxFinite,
+            height: 360,
+            child: chats.isEmpty
+                ? Center(
+                    child: Text(
+                      _am ? 'ውይይት አልተገኘም።' : 'No conversations found.',
+                    ),
+                  )
+                : ListView.separated(
+                    itemCount: chats.length,
+                    separatorBuilder: (_, __) => const Divider(height: 1),
+                    itemBuilder: (context, index) {
+                      final chat = chats[index];
+
+                      return ListTile(
+                        leading: const CircleAvatar(
+                          child: Icon(Icons.person),
+                        ),
+                        title: Text(
+                          chat.title,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                        ),
+                        subtitle: chat.unreadCount > 0
+                            ? Text(
+                                _am
+                                    ? '${chat.unreadCount} ያልተነበቡ መልዕክቶች'
+                                    : '${chat.unreadCount} unread messages',
+                              )
+                            : null,
+                        onTap: () => Navigator.pop(dialogContext, chat),
+                      );
+                    },
+                  ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext),
+              child: Text(_am ? 'ዝጋ' : 'Close'),
+            ),
+          ],
+        );
+      },
+    );
+  }
+
+  Future<void> _handleChatCommand({
+    required bool autoRead,
+    bool readLatestOnly = false,
+  }) async {
+    if (!_telegramConnected) {
+      _setStatus(_am
+          ? 'እባክዎ መጀመሪያ ቴሌግራምን ያገናኙ።'
+          : 'Please connect Telegram first.');
+      return;
+    }
+
+    if (_telegramChats.isEmpty) {
+      await _telegramService.refreshChats();
+
+      if (!mounted) return;
+
+      setState(() {
+        _statusMessage = _am
+            ? 'የቴሌግራም ውይይቶችን በመጫን ላይ ነው። እንደገና ይሞክሩ።'
+            : 'Loading Telegram conversations. Please try again shortly.';
+      });
+      return;
+    }
+
+    final chat = await _chooseChat(
+      chats: _telegramChats,
+      title: _am ? 'ውይይት ይምረጡ' : 'Choose a conversation',
+    );
+
+    if (!mounted || chat == null) return;
+
+    _openChat(
+      chat,
+      autoRead: autoRead,
+      readLatestOnly: readLatestOnly,
+    );
+
+    _setStatus(
+      autoRead
+          ? (_am
+              ? '${chat.title} ውይይት እየተከፈተ ነው።'
+              : 'Opening ${chat.title} to read messages.')
+          : (_am
+              ? '${chat.title} ውይይት እየተከፈተ ነው።'
+              : 'Opening ${chat.title}.'),
+    );
+  }
+
+  void _setStatus(String value) {
+    if (!mounted) return;
+    setState(() {
+      _statusMessage = value;
+    });
+  }
+
   Future<void> _toggleListening() async {
     if (_isInitializing) return;
 
@@ -275,15 +575,13 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // AMHARIC: Record audio on the phone.
   Future<void> _startAmharicRecording() async {
     setState(() {
       _isInitializing = true;
       _usingAmharicBackend = true;
       _recognizedText = '';
       _statusMessage = 'የአማርኛ ድምፅ ስርዓትን በመክፈት ላይ...';
-      _localeDebugText =
-          'Hohe Amharic ONNX backend\n'
+      _localeDebugText = 'Hohe Amharic ONNX backend\n'
           'Server: configured in AmharicSpeechApi';
     });
 
@@ -313,7 +611,6 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // AMHARIC: Stop recording, upload audio and receive transcription.
   Future<void> _stopAmharicRecording() async {
     setState(() {
       _isInitializing = true;
@@ -322,8 +619,7 @@ class _HomeScreenState extends State<HomeScreen> {
     });
 
     try {
-      final transcription =
-          await _amharicSpeechApi.stopAndTranscribe();
+      final transcription = await _amharicSpeechApi.stopAndTranscribe();
 
       if (!mounted) return;
 
@@ -350,7 +646,6 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  // ENGLISH: Use Android speech recognition.
   Future<void> _startEnglishListening() async {
     setState(() {
       _isInitializing = true;
@@ -390,8 +685,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ? 'No speech languages returned by the recognition service.'
                   : _availableLocales
                       .map(
-                        (locale) =>
-                            '${locale.name} (${locale.localeId})',
+                        (locale) => '${locale.name} (${locale.localeId})',
                       )
                       .join('\n');
             });
@@ -412,8 +706,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
       if (locale == null) {
         setState(() {
-          _statusMessage =
-              'No English speech recognition language was found.';
+          _statusMessage = 'No English speech recognition language was found.';
         });
         return;
       }
@@ -431,9 +724,7 @@ class _HomeScreenState extends State<HomeScreen> {
           });
 
           if (result.finalResult) {
-            unawaited(
-              _processRecognizedText(result.recognizedWords),
-            );
+            unawaited(_processRecognizedText(result.recognizedWords));
           }
         },
         listenOptions: SpeechListenOptions(
@@ -467,29 +758,22 @@ class _HomeScreenState extends State<HomeScreen> {
 
   LocaleName? _findEnglishLocale() {
     final matches = _availableLocales.where((locale) {
-      final id =
-          locale.localeId.toLowerCase().replaceAll('_', '-');
-
+      final id = locale.localeId.toLowerCase().replaceAll('_', '-');
       return id == 'en' || id.startsWith('en-');
     }).toList();
 
     if (matches.isEmpty) return null;
 
     for (final locale in matches) {
-      final id =
-          locale.localeId.toLowerCase().replaceAll('_', '-');
-
+      final id = locale.localeId.toLowerCase().replaceAll('_', '-');
       if (id == 'en-us') return locale;
     }
 
     return matches.first;
   }
 
-  // Process recognized speech and respond to voice commands.
   Future<void> _processRecognizedText(String text) async {
-    if (text.trim().isEmpty ||
-        !mounted ||
-        _isProcessingResult) {
+    if (text.trim().isEmpty || !mounted || _isProcessingResult) {
       return;
     }
 
@@ -498,7 +782,6 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       final result = _commandProcessor.process(text);
 
-      // Handle message confirmation.
       if (result.status == CommandStatus.confirmationRequired) {
         final command = result.command!;
 
@@ -506,9 +789,7 @@ class _HomeScreenState extends State<HomeScreen> {
           context: context,
           barrierDismissible: false,
           builder: (dialogContext) => AlertDialog(
-            title: Text(
-              _am ? 'መልዕክት ማረጋገጫ' : 'Confirm message',
-            ),
+            title: Text(_am ? 'መልዕክት ማረጋገጫ' : 'Confirm message'),
             content: Text(
               _am
                   ? 'ለ${command.recipientName} ይህን መልዕክት መላክ ይፈልጋሉ?\n\n'
@@ -518,15 +799,11 @@ class _HomeScreenState extends State<HomeScreen> {
             ),
             actions: [
               TextButton(
-                onPressed: () {
-                  Navigator.pop(dialogContext, false);
-                },
+                onPressed: () => Navigator.pop(dialogContext, false),
                 child: Text(_am ? 'ይቅር' : 'Cancel'),
               ),
               FilledButton(
-                onPressed: () {
-                  Navigator.pop(dialogContext, true);
-                },
+                onPressed: () => Navigator.pop(dialogContext, true),
                 child: Text(_am ? 'አረጋግጥ' : 'Confirm'),
               ),
             ],
@@ -535,127 +812,160 @@ class _HomeScreenState extends State<HomeScreen> {
 
         if (!mounted) return;
 
-        final confirmationResult =
-            _commandProcessor.confirmPendingCommand(
+        final confirmationResult = _commandProcessor.confirmPendingCommand(
           confirmed: confirmed == true,
         );
 
-        setState(() {
-          _statusMessage =
-              confirmationResult.status == CommandStatus.ready
-                  ? (_am
-                      ? 'ተረጋግጧል። የቴሌግራም ግንኙነት ሲጨመር ይላካል።'
-                      : 'Confirmed. Ready for Telegram integration.')
-                  : (_am
-                      ? 'መልዕክት መላኩ ተሰርዟል።'
-                      : 'Message cancelled.');
-        });
-
+        _setStatus(
+          confirmationResult.status == CommandStatus.ready
+              ? (_am
+                  ? 'ተረጋግጧል። የመልዕክት መላክ ቀጣይ ደረጃ ነው።'
+                  : 'Confirmed. Actual message sending is the next integration step.')
+              : (_am ? 'መልዕክት መላኩ ተሰርዟል።' : 'Message cancelled.'),
+        );
         return;
       }
 
       if (!mounted) return;
 
-      String message;
-
       switch (result.status) {
         case CommandStatus.unknown:
-          message = _am
-              ? 'ትእዛዙን አልተረዳሁም። እባክዎ እንደገና ይሞክሩ።'
-              : 'I did not understand that command. Please try again.';
+          _setStatus(
+            _am
+                ? 'ትእዛዙን አልተረዳሁም። እባክዎ እንደገና ይሞክሩ።'
+                : 'I did not understand that command. Please try again.',
+          );
           break;
 
         case CommandStatus.invalid:
-          message = result.message;
+          _setStatus(result.message);
           break;
 
         case CommandStatus.cancelled:
-          message = _am
-              ? 'ትእዛዙ ተሰርዟል።'
-              : 'Command cancelled.';
+          _setStatus(_am ? 'ትእዛዙ ተሰርዟል።' : 'Command cancelled.');
           break;
 
         case CommandStatus.confirmationRequired:
-          message = '';
           break;
 
         case CommandStatus.ready:
-          final intent = result.command?.intent;
-
-          switch (intent) {
-            case VoiceIntent.help:
-              message = _am
-                  ? '''VoiceMate እርዳታ
-
-የሚገኙ የትእዛዝ አይነቶች፦
-
-1. መልዕክት መላክ
-2. መልዕክቶችን ማንበብ
-3. ያልተነበቡ መልዕክቶችን ማንበብ
-4. የመጨረሻውን መልዕክት ማንበብ
-5. ውይይቶችን ማየት
-6. እውቂያዎችን መፈለግ
-7. መልዕክቶችን መፈለግ
-
-የቴሌግራም ተግባራት በቀጣይ ይጨመራሉ።'''
-                  : '''VoiceMate Help
-
-Available command categories:
-
-1. Send messages
-2. Read messages
-3. Read unread messages
-4. Read the latest message
-5. View conversations
-6. Search contacts
-7. Search messages
-
-Telegram actions will be integrated in the next development stage.''';
-              break;
-
-            case VoiceIntent.repeat:
-              message = _am
-                  ? 'የመድገም ትእዛዝ ታውቋል።'
-                  : 'Repeat command recognized.';
-              break;
-
-            case VoiceIntent.changeLanguage:
-              message = _am
-                  ? 'ቋንቋውን ለመቀየር ከላይ ያለውን የቋንቋ ምልክት ይጠቀሙ።'
-                  : 'Use the language button above to change languages.';
-              break;
-
-            case VoiceIntent.cancel:
-            case VoiceIntent.stop:
-              message = _am
-                  ? 'ትእዛዙ ተሰርዟል።'
-                  : 'Command stopped or cancelled.';
-              break;
-
-            case VoiceIntent.unknown:
-            case VoiceIntent.sendMessage:
-            case VoiceIntent.readMessages:
-            case VoiceIntent.readUnreadMessages:
-            case VoiceIntent.readLastMessage:
-            case VoiceIntent.readChat:
-            case VoiceIntent.listChats:
-            case VoiceIntent.searchContact:
-            case VoiceIntent.searchMessage:
-            case VoiceIntent.replyMessage:
-            case null:
-              message = _am
-                  ? 'ትእዛዙ ታውቋል። የቴሌግራም ግንኙነት ሲጨመር ይህ ተግባር ይሰራል።'
-                  : 'Command recognized. This feature will work after Telegram integration.';
-              break;
-          }
+          await _executeVoiceCommand(result.command!);
           break;
       }
-
-      setState(() {
-        _statusMessage = message;
-      });
     } finally {
       _isProcessingResult = false;
+    }
+  }
+
+  Future<void> _executeVoiceCommand(VoiceCommand command) async {
+    switch (command.intent) {
+      case VoiceIntent.help:
+        _setStatus(
+          _am
+              ? 'የሚገኙ ትእዛዞች፦\n'
+                  '• ውይይቶቼን አሳይ\n'
+                  '• መልዕክቶቼን አንብብ\n'
+                  '• የመጨረሻውን መልዕክት\n'
+                  '• ያልተነበቡ መልዕክቶች'
+              : 'Available commands:\n'
+                  '• Show my chats\n'
+                  '• Read messages\n'
+                  '• Read last message\n'
+                  '• Read unread messages\n'
+                  '• Help',
+        );
+        break;
+
+      case VoiceIntent.listChats:
+        await _handleChatCommand(autoRead: false);
+        break;
+
+      case VoiceIntent.readMessages:
+        await _handleChatCommand(autoRead: true);
+        break;
+
+      case VoiceIntent.readLastMessage:
+        await _handleChatCommand(
+          autoRead: true,
+          readLatestOnly: true,
+        );
+        break;
+
+      case VoiceIntent.readUnreadMessages:
+        final unreadChats =
+            _telegramChats.where((chat) => chat.unreadCount > 0).toList();
+
+        if (unreadChats.isEmpty) {
+          _setStatus(
+            _am
+                ? 'ያልተነበቡ መልዕክቶች ያላቸው ውይይቶች አልተገኙም።'
+                : 'No conversations with unread messages were found.',
+          );
+        } else {
+          _setStatus(
+            _am
+                ? 'ያልተነበቡ መልዕክቶች ያሉባቸውን ውይይቶች ይምረጡ።'
+                : 'Choose a conversation with unread messages.',
+          );
+
+          final chat = await _chooseChat(
+            chats: unreadChats,
+            title: _am
+                ? 'ያልተነበቡ መልዕክቶች'
+                : 'Unread conversations',
+          );
+
+          if (mounted && chat != null) {
+            _openChat(chat);
+            _setStatus(
+              _am
+                  ? '${chat.title} ተከፍቷል።'
+                  : 'Opened ${chat.title}.',
+            );
+          }
+        }
+        break;
+
+      case VoiceIntent.repeat:
+        _setStatus(
+          _am
+              ? 'የመድገም ትእዛዝ ታውቋል።'
+              : 'Repeat command recognized.',
+        );
+        break;
+
+      case VoiceIntent.changeLanguage:
+        _setStatus(
+          _am
+              ? 'ቋንቋውን ለመቀየር ከላይ ያለውን የቋንቋ ምልክት ይጠቀሙ።'
+              : 'Use the language button above to change languages.',
+        );
+        break;
+
+      case VoiceIntent.cancel:
+      case VoiceIntent.stop:
+        _setStatus(_am ? 'ትእዛዙ ተሰርዟል።' : 'Command stopped or cancelled.');
+        break;
+
+      case VoiceIntent.sendMessage:
+        _setStatus(
+          _am
+              ? 'የመልዕክት መላክ በቀጣይ ደረጃ ይጨመራል።'
+              : 'Message sending will be connected in the next step.',
+        );
+        break;
+
+      case VoiceIntent.readChat:
+      case VoiceIntent.searchContact:
+      case VoiceIntent.searchMessage:
+      case VoiceIntent.replyMessage:
+      case VoiceIntent.unknown:
+        _setStatus(
+          _am
+              ? 'ይህ ትእዛዝ ገና አልተገናኘም።'
+              : 'This command has not been integrated yet.',
+        );
+        break;
     }
   }
 
@@ -663,6 +973,8 @@ Telegram actions will be integrated in the next development stage.''';
   void dispose() {
     unawaited(_speech.stop());
     unawaited(_amharicSpeechApi.dispose());
+    unawaited(_telegramStatusSubscription?.cancel());
+    unawaited(_telegramChatsSubscription?.cancel());
     _telegramService.dispose();
     super.dispose();
   }
