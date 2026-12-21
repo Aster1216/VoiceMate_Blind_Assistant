@@ -6,8 +6,51 @@ class VoiceCommandParser {
     final text = input.trim();
     final normalized = _normalize(text);
 
-    if (normalized.isEmpty) {
-      return _unknown();
+    if (normalized.isEmpty) return _unknown();
+
+    // English: open chat with Aster
+    final englishWith = RegExp(
+      r"^open\s+(?:the\s+)?chat\s+with\s+(.+)$",
+      caseSensitive: false,
+    ).firstMatch(normalized);
+
+    if (englishWith != null) {
+      return _namedChat(englishWith.group(1)!, 'en', 0.95);
+    }
+
+    // English: open Aster's chat / open Aster chat
+    final englishPossessive = RegExp(
+      r"^open\s+(.+?)['’]s\s+(?:chat|conversation)$",
+      caseSensitive: false,
+    ).firstMatch(normalized);
+
+    if (englishPossessive != null) {
+      return _namedChat(englishPossessive.group(1)!, 'en', 0.95);
+    }
+
+    final englishSimple = RegExp(
+      r"^open\s+(?:the\s+)?(.+?)\s+(?:chat|conversation)$",
+      caseSensitive: false,
+    ).firstMatch(normalized);
+
+    if (englishSimple != null) {
+      return _namedChat(englishSimple.group(1)!, 'en', 0.95);
+    }
+
+    // Amharic:
+    // የAsterን ቻት ክፈት
+    // የAster ቻት ክፈት
+    // የAsterን ውይይት ክፈት
+    final amharicOpenChat = RegExp(
+      r'^የ(.+?)(?:ን)?\s+(?:ቻት|ውይይት|መል[ዕእ]ክት)\s+ክፈት$',
+    ).firstMatch(normalized);
+
+    if (amharicOpenChat != null) {
+      final name = amharicOpenChat.group(1)?.trim() ?? '';
+
+      if (name.isNotEmpty) {
+        return _namedChat(name, 'am', 0.90);
+      }
     }
 
     // English commands
@@ -19,17 +62,11 @@ class VoiceCommandParser {
       return _command(VoiceIntent.help, 'en', 0.98);
     }
 
-    if (_matches(normalized, [
-      'cancel',
-      'cancel that',
-    ])) {
+    if (_matches(normalized, ['cancel', 'cancel that'])) {
       return _command(VoiceIntent.cancel, 'en', 0.98);
     }
 
-    if (_matches(normalized, [
-      'stop',
-      'stop listening',
-    ])) {
+    if (_matches(normalized, ['stop', 'stop listening'])) {
       return _command(VoiceIntent.stop, 'en', 0.98);
     }
 
@@ -75,31 +112,19 @@ class VoiceCommandParser {
     }
 
     // Amharic commands
-    if (_containsAny(normalized, [
-      'እርዳኝ',
-      'እገዛ',
-    ])) {
+    if (_containsAny(normalized, ['እርዳኝ', 'እገዛ'])) {
       return _command(VoiceIntent.help, 'am', 0.95);
     }
 
-    if (_containsAny(normalized, [
-      'ሰርዝ',
-      'ይቅር',
-    ])) {
+    if (_containsAny(normalized, ['ሰርዝ', 'ይቅር'])) {
       return _command(VoiceIntent.cancel, 'am', 0.90);
     }
 
-    if (_containsAny(normalized, [
-      'አቁም',
-      'ማዳመጥ አቁም',
-    ])) {
+    if (_containsAny(normalized, ['አቁም', 'ማዳመጥ አቁም'])) {
       return _command(VoiceIntent.stop, 'am', 0.90);
     }
 
-    if (_containsAny(normalized, [
-      'ድገም',
-      'እንደገና ተናገር',
-    ])) {
+    if (_containsAny(normalized, ['ድገም', 'እንደገና ተናገር'])) {
       return _command(VoiceIntent.repeat, 'am', 0.90);
     }
 
@@ -132,10 +157,10 @@ class VoiceCommandParser {
       return _command(VoiceIntent.listChats, 'am', 0.90);
     }
 
-    // Explicit English send format:
-    // "send message to Abel: I will call you"
+    // English send:
+    // send message to Abel: I will call you
     final englishSend = RegExp(
-      r'^(?:send|message)\s+(?:a\s+)?message\s+to\s+(.+?)\s*[:]\s*(.+)$',
+      r'^(?:send|message)\s+(?:a\s+)?message\s+to\s+(.+?)\s*:\s*(.+)$',
       caseSensitive: false,
     ).firstMatch(text);
 
@@ -149,8 +174,8 @@ class VoiceCommandParser {
       );
     }
 
-    // Explicit Amharic send format:
-    // "ለአቤል መልዕክት ላክ፡ ደህና ነህ?"
+    // Amharic send:
+    // ለአቤል መልዕክት ላክ፡ ደህና ነህ?
     final amharicSend = RegExp(
       r'^ለ(.+?)\s+መል[ዕእ]ክት\s+ላክ\s*[፡:]\s*(.+)$',
     ).firstMatch(text);
@@ -166,6 +191,24 @@ class VoiceCommandParser {
     }
 
     return _unknown();
+  }
+
+  VoiceCommand _namedChat(
+    String rawName,
+    String language,
+    double confidence,
+  ) {
+    final name = rawName.trim().replaceAll(
+      RegExp(r"^['’]|['’]$"),
+      '',
+    );
+
+    return VoiceCommand(
+      intent: VoiceIntent.readChat,
+      recipientName: name,
+      sourceLanguage: language,
+      confidence: confidence,
+    );
   }
 
   String _normalize(String input) {

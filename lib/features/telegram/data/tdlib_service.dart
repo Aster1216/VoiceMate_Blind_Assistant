@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
@@ -115,6 +114,19 @@ class TelegramMessage {
   final String senderName;
   final Map<String, dynamic> rawData;
 
+  TelegramMessage copyWith({String? senderName}) {
+    return TelegramMessage(
+      id: id,
+      chatId: chatId,
+      date: date,
+      isOutgoing: isOutgoing,
+      text: text,
+      contentType: contentType,
+      senderName: senderName ?? this.senderName,
+      rawData: rawData,
+    );
+  }
+
   factory TelegramMessage.fromMap(Map<String, dynamic> json) {
     final content = json['content'];
     final contentMap =
@@ -190,6 +202,11 @@ class TdlibService {
   final Map<int, TelegramChat> _chatCache = {};
   final Map<int, List<TelegramMessage>> _messagesByChat = {};
   final Map<String, int> _pendingHistoryRequests = {};
+  final Map<String, Completer<List<TelegramMessage>>> _pendingUnreadRequests =
+      {};
+  final Map<String, int> _pendingUserRequests = {};
+  final Map<int, String> _userNames = {};
+  final Map<int, Completer<void>> _userNameWaiters = {};
 
   List<int> _chatOrder = [];
 
@@ -219,6 +236,7 @@ class TdlibService {
   bool _started = false;
   bool _parametersSent = false;
   bool _chatLoadRequested = false;
+  Completer<void>? _chatListLoadCompleter;
 
   void _setStatus(String status) {
     currentStatus = status;
@@ -283,8 +301,7 @@ class TdlibService {
 
       if (raw == null || raw.isEmpty) return;
 
-      final Map<String, dynamic> json =
-          jsonDecode(raw) as Map<String, dynamic>;
+      final Map<String, dynamic> json = jsonDecode(raw) as Map<String, dynamic>;
 
       final type = json['@type'];
 
@@ -310,6 +327,14 @@ class TdlibService {
       // Handle requested message history.
       if (type == 'messages') {
         _handleMessagesResponse(json);
+      }
+
+      if (type == 'user') {
+        _handleUserResponse(json);
+      }
+
+      if (type == 'updateUser') {
+        _handleUserUpdate(json);
       }
 
       // Keep the visible conversation up to date.
@@ -497,6 +522,7 @@ class TdlibService {
     if (extra is! String) return;
 
     final chatId = _pendingHistoryRequests.remove(extra);
+    final unreadCompleter = _pendingUnreadRequests.remove(extra);
     if (chatId == null) return;
 
     final rawMessages = json['messages'];
@@ -510,8 +536,32 @@ class TdlibService {
       }
     }
 
-    // TDLib returns history newest-first. Display oldest-first.
+    // TDLib returns history newest-first. Store/display oldest-first.
     parsed.sort((a, b) => a.date.compareTo(b.date));
+
+    if (unreadCompleter != null) {
+      final chat = _chatCache[chatId];
+      final lastReadId =
+          (chat?.rawData['last_read_inbox_message_id'] as num?)?.toInt();
+
+      final incoming = parsed.where((message) => !message.isOutgoing).toList();
+      List<TelegramMessage> unread;
+
+      if (lastReadId != null && lastReadId > 0) {
+        unread = incoming.where((message) => message.id > lastReadId).toList();
+      } else {
+        final count = chat?.unreadCount ?? 0;
+        unread = count <= 0
+            ? <TelegramMessage>[]
+            : incoming.length <= count
+                ? incoming
+                : incoming.sublist(incoming.length - count);
+      }
+
+      unreadCompleter.complete(unread);
+      return;
+    }
+
     _messagesByChat[chatId] = parsed;
     _publishMessages(chatId);
 
@@ -519,6 +569,142 @@ class TdlibService {
     debugPrint(
       'VOICEMATE: Loaded ${parsed.length} messages for chat $chatId.',
     );
+  }
+
+  /// Fetches incoming messages that are still unread in Telegram.
+  ///
+  /// This does not call viewMessages/readChatInbox, so it does not
+  /// intentionally mark messages as read before the user opens them.
+  Future<List<TelegramMessage>> getUnreadMessages({
+    int limitPerChat = 100,
+  }) async {
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
+      throw StateError('Connect Telegram before reading unread messages.');
+    }
+
+    final unreadChats =
+        _orderedChats().where((chat) => chat.unreadCount > 0).toList();
+    if (unreadChats.isEmpty) return <TelegramMessage>[];
+
+    final requests = <Future<List<TelegramMessage>>>[];
+
+    for (final chat in unreadChats) {
+      final extra =
+          'voicemate_unread_${chat.id}_${DateTime.now().microsecondsSinceEpoch}';
+      final completer = Completer<List<TelegramMessage>>();
+      _pendingHistoryRequests[extra] = chat.id;
+      _pendingUnreadRequests[extra] = completer;
+
+      TdPlugin.instance.tdSend(
+        _clientId!,
+        jsonEncode({
+          '@type': 'getChatHistory',
+          'chat_id': chat.id,
+          'from_message_id': 0,
+          'offset': 0,
+          'limit': limitPerChat.clamp(1, 100),
+          'only_local': false,
+          '@extra': extra,
+        }),
+      );
+
+      requests.add(completer.future.timeout(
+        const Duration(seconds: 20),
+        onTimeout: () {
+          _pendingUnreadRequests.remove(extra);
+          _pendingHistoryRequests.remove(extra);
+          return <TelegramMessage>[];
+        },
+      ));
+    }
+
+    final batches = await Future.wait(requests);
+    final messages = batches.expand((batch) => batch).toList()
+      ..sort((a, b) {
+        final byDate = a.date.compareTo(b.date);
+        return byDate != 0 ? byDate : a.id.compareTo(b.id);
+      });
+
+    await _resolveUnreadSenderNames(messages);
+    return messages;
+  }
+
+  Future<void> _resolveUnreadSenderNames(
+    List<TelegramMessage> messages,
+  ) async {
+    final userIds = <int>{};
+    for (final message in messages) {
+      final sender = message.rawData['sender_id'];
+      if (sender is Map && sender['@type'] == 'messageSenderUser') {
+        final id = (sender['user_id'] as num?)?.toInt();
+        if (id != null && !_userNames.containsKey(id)) userIds.add(id);
+      }
+    }
+
+    final waits = <Future<void>>[];
+    for (final userId in userIds) {
+      final extra =
+          'voicemate_user_${userId}_${DateTime.now().microsecondsSinceEpoch}';
+      final completer = Completer<void>();
+      _pendingUserRequests[extra] = userId;
+      _userNameWaiters[userId] = completer;
+      TdPlugin.instance.tdSend(
+        _clientId!,
+        jsonEncode({
+          '@type': 'getUser',
+          'user_id': userId,
+          '@extra': extra,
+        }),
+      );
+      waits.add(completer.future.timeout(
+        const Duration(seconds: 5),
+        onTimeout: () {
+          _userNameWaiters.remove(userId);
+        },
+      ));
+    }
+    if (waits.isNotEmpty) await Future.wait(waits);
+
+    for (var i = 0; i < messages.length; i++) {
+      final message = messages[i];
+      final sender = message.rawData['sender_id'];
+      String name = message.senderName;
+      if (sender is Map && sender['@type'] == 'messageSenderUser') {
+        final id = (sender['user_id'] as num?)?.toInt();
+        if (id != null) name = _userNames[id] ?? name;
+      } else if (sender is Map && sender['@type'] == 'messageSenderChat') {
+        final id = (sender['chat_id'] as num?)?.toInt();
+        if (id != null) name = _chatCache[id]?.title ?? name;
+      }
+      if (name.isEmpty) {
+        name = _chatCache[message.chatId]?.title ?? 'Unknown sender';
+      }
+      messages[i] = message.copyWith(senderName: name);
+    }
+  }
+
+  void _handleUserResponse(Map<String, dynamic> json) {
+    final extra = json['@extra'];
+    if (extra is! String) return;
+    final userId = _pendingUserRequests.remove(extra);
+    if (userId == null) return;
+    _storeUserName(userId, json);
+  }
+
+  void _handleUserUpdate(Map<String, dynamic> json) {
+    final user = json['user'];
+    if (user is! Map<String, dynamic>) return;
+    final userId = (user['id'] as num?)?.toInt();
+    if (userId != null) _storeUserName(userId, user);
+  }
+
+  void _storeUserName(int userId, Map<String, dynamic> user) {
+    final first = (user['first_name'] as String? ?? '').trim();
+    final last = (user['last_name'] as String? ?? '').trim();
+    final name = '$first $last'.trim();
+    if (name.isNotEmpty) _userNames[userId] = name;
+    final waiter = _userNameWaiters.remove(userId);
+    if (waiter != null && !waiter.isCompleted) waiter.complete();
   }
 
   void _handleNewMessage(Map<String, dynamic> json) {
@@ -561,6 +747,21 @@ class TdlibService {
 
     _setStatus('Loading your Telegram conversations...');
 
+    final existing = _chatListLoadCompleter;
+    if (existing != null && !existing.isCompleted) {
+      await existing.future.timeout(
+        const Duration(seconds: 15),
+        onTimeout: () {},
+      );
+      if (!existing.isCompleted &&
+          identical(_chatListLoadCompleter, existing)) {
+        _chatListLoadCompleter = null;
+      }
+      return;
+    }
+
+    final completer = Completer<void>();
+    _chatListLoadCompleter = completer;
     final request = {
       '@type': 'getChats',
       'chat_list': {
@@ -574,6 +775,15 @@ class TdlibService {
       _clientId!,
       jsonEncode(request),
     );
+
+    await completer.future.timeout(
+      const Duration(seconds: 15),
+      onTimeout: () {},
+    );
+    if (!completer.isCompleted &&
+        identical(_chatListLoadCompleter, completer)) {
+      _chatListLoadCompleter = null;
+    }
   }
 
   void _handleInitialChatsResponse(
@@ -586,6 +796,10 @@ class TdlibService {
     }
 
     _publishChats();
+    final completer = _chatListLoadCompleter;
+    if (completer != null && !completer.isCompleted) {
+      completer.complete();
+    }
 
     _setStatus(
       'Telegram conversations loaded: ${_chatCache.length}',
@@ -772,6 +986,14 @@ class TdlibService {
     _chatsController.close();
     _messagesController.close();
 
+    for (final completer in _pendingUnreadRequests.values) {
+      if (!completer.isCompleted) completer.complete(<TelegramMessage>[]);
+    }
+    for (final completer in _userNameWaiters.values) {
+      if (!completer.isCompleted) completer.complete();
+    }
+    _pendingUnreadRequests.clear();
+    _userNameWaiters.clear();
     _started = false;
   }
 }

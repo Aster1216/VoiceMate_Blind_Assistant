@@ -1,4 +1,3 @@
-
 import 'dart:async';
 import 'dart:convert';
 
@@ -6,8 +5,10 @@ import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
+import 'package:speech_to_text/speech_to_text.dart';
 
 import '../../../core/localization/app_language.dart';
+import '../../speech/data/amharic_speech_api.dart';
 import '../data/tdlib_service.dart';
 
 class TelegramChatScreen extends StatefulWidget {
@@ -40,6 +41,18 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
   final FlutterTts _tts = FlutterTts();
   final AudioPlayer _audioPlayer = AudioPlayer();
+  final SpeechToText _speech = SpeechToText();
+  final AmharicSpeechApi _amharicSpeechApi = AmharicSpeechApi();
+
+  List<LocaleName> _availableLocales = [];
+  bool _speechAvailable = false;
+  bool _isListening = false;
+  bool _isInitializingSpeech = false;
+  bool _usingAmharicBackend = false;
+  bool _isProcessingVoiceCommand = false;
+  bool _voiceCommandHandled = false;
+  String _recognizedText = '';
+  String _voiceStatus = '';
 
   StreamSubscription<List<TelegramMessage>>? _messagesSubscription;
   Completer<void>? _audioCompletion;
@@ -250,9 +263,8 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       return;
     }
 
-    var readableMessages = _messages
-        .where((message) => message.text.trim().isNotEmpty)
-        .toList();
+    var readableMessages =
+        _messages.where((message) => message.text.trim().isNotEmpty).toList();
 
     if (latestOnly && readableMessages.isNotEmpty) {
       readableMessages = [readableMessages.last];
@@ -260,9 +272,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
     if (readableMessages.isEmpty) {
       _showMessage(
-        _am
-            ? 'ለማንበብ የሚችል ጽሑፍ የለም።'
-            : 'There are no text messages to read.',
+        _am ? 'ለማንበብ የሚችል ጽሑፍ የለም።' : 'There are no text messages to read.',
       );
       return;
     }
@@ -281,9 +291,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       }
     } catch (error) {
       if (mounted && !_stopRequested) {
-        final errorText = error
-            .toString()
-            .replaceFirst('Bad state: ', '');
+        final errorText = error.toString().replaceFirst('Bad state: ', '');
 
         setState(() {
           _speechError = errorText;
@@ -321,6 +329,284 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       setState(() {
         _isSpeaking = false;
       });
+    }
+  }
+
+  Future<void> _toggleVoiceInput() async {
+    if (_isInitializingSpeech || _isProcessingVoiceCommand) return;
+
+    if (_isListening) {
+      if (_usingAmharicBackend) {
+        await _stopAmharicVoiceInput();
+      } else {
+        final captured = _recognizedText.trim();
+        await _speech.stop();
+        if (mounted) {
+          setState(() => _isListening = false);
+        }
+        if (captured.isNotEmpty) {
+          await _handleVoiceCommand(captured);
+        }
+      }
+      return;
+    }
+
+    if (_isSpeaking) {
+      await _stopReading();
+    }
+
+    _voiceCommandHandled = false;
+    if (_am) {
+      await _startAmharicVoiceInput();
+    } else {
+      await _startEnglishVoiceInput();
+    }
+  }
+
+  Future<void> _startAmharicVoiceInput() async {
+    setState(() {
+      _isInitializingSpeech = true;
+      _usingAmharicBackend = true;
+      _recognizedText = '';
+      _voiceStatus = 'የአማርኛ ድምፅ ስርዓትን በመክፈት ላይ...';
+    });
+
+    try {
+      await _amharicSpeechApi.startRecording();
+      if (!mounted) return;
+      setState(() {
+        _isListening = true;
+        _voiceStatus = 'አሁን ይናገሩ። ለማቆም ማይክሮፎኑን ይጫኑ።';
+      });
+    } catch (error) {
+      _usingAmharicBackend = false;
+      if (mounted) {
+        setState(() {
+          _isListening = false;
+          _voiceStatus = 'የድምፅ ስህተት: $error';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _isInitializingSpeech = false);
+    }
+  }
+
+  Future<void> _stopAmharicVoiceInput() async {
+    setState(() {
+      _isInitializingSpeech = true;
+      _isListening = false;
+      _voiceStatus = 'ድምፁን በመተንተን ላይ...';
+    });
+
+    try {
+      final transcription = await _amharicSpeechApi.stopAndTranscribe();
+      if (!mounted) return;
+      setState(() => _recognizedText = transcription);
+      if (transcription.trim().isEmpty) {
+        setState(() => _voiceStatus = 'ንግግሩ አልተለየም። እንደገና ይሞክሩ።');
+      } else {
+        await _handleVoiceCommand(transcription);
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _voiceStatus = 'የአማርኛ ድምፅ ስህተት: $error');
+      }
+    } finally {
+      _usingAmharicBackend = false;
+      if (mounted) setState(() => _isInitializingSpeech = false);
+    }
+  }
+
+  LocaleName? _findEnglishVoiceLocale() {
+    for (final locale in _availableLocales) {
+      final id = locale.localeId.toLowerCase().replaceAll('_', '-');
+      if (id == 'en-us') return locale;
+    }
+    for (final locale in _availableLocales) {
+      final id = locale.localeId.toLowerCase().replaceAll('_', '-');
+      if (id == 'en' || id.startsWith('en-')) return locale;
+    }
+    return null;
+  }
+
+  Future<void> _startEnglishVoiceInput() async {
+    setState(() {
+      _isInitializingSpeech = true;
+      _recognizedText = '';
+      _voiceStatus = 'Initializing English speech recognition...';
+    });
+
+    try {
+      if (!_speechAvailable) {
+        _speechAvailable = await _speech.initialize(
+          onStatus: (status) {
+            if (!mounted) return;
+            if (status == 'notListening' || status == 'done') {
+              setState(() => _isListening = false);
+              final captured = _recognizedText.trim();
+              if (captured.isNotEmpty && !_isProcessingVoiceCommand) {
+                unawaited(_handleVoiceCommand(captured));
+              }
+            }
+          },
+          onError: (error) {
+            if (!mounted) return;
+            setState(() {
+              _isListening = false;
+              _voiceStatus = 'Speech error: ${error.errorMsg}';
+            });
+          },
+        );
+        if (_speechAvailable) {
+          _availableLocales = await _speech.locales();
+        }
+      }
+
+      if (!_speechAvailable) {
+        throw StateError('Speech recognition is unavailable.');
+      }
+
+      final locale = _findEnglishVoiceLocale();
+
+      if (locale == null) {
+        throw StateError('No English speech recognition language was found.');
+      }
+
+      setState(() => _voiceStatus = 'Listening... Speak now.');
+      await _speech.listen(
+        onResult: (result) {
+          if (!mounted) return;
+          setState(() => _recognizedText = result.recognizedWords);
+          if (result.finalResult && result.recognizedWords.trim().isNotEmpty) {
+            unawaited(_handleVoiceCommand(result.recognizedWords));
+          }
+        },
+        listenFor: const Duration(seconds: 15),
+        pauseFor: const Duration(seconds: 4),
+        listenOptions: SpeechListenOptions(
+          localeId: locale.localeId,
+          partialResults: true,
+          cancelOnError: true,
+          listenMode: ListenMode.dictation,
+        ),
+      );
+      if (mounted) setState(() => _isListening = _speech.isListening);
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _isListening = false;
+          _voiceStatus = 'Speech error: $error';
+        });
+      }
+    } finally {
+      if (mounted) setState(() => _isInitializingSpeech = false);
+    }
+  }
+
+  String _compactVoiceText(String value) =>
+      value.toLowerCase().replaceAll(RegExp(r'[\s፣።!?.,:;]+'), '');
+
+  Future<void> _handleVoiceCommand(String spokenText) async {
+    final text = spokenText.trim();
+    if (text.isEmpty ||
+        !mounted ||
+        _isProcessingVoiceCommand ||
+        _voiceCommandHandled) {
+      return;
+    }
+
+    _voiceCommandHandled = true;
+    _isProcessingVoiceCommand = true;
+    try {
+      final value = text.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
+      final compact = _compactVoiceText(text);
+
+      final stopCommand = value == 'stop' ||
+          value == 'stop reading' ||
+          value == 'be quiet' ||
+          compact.contains('አቁም') ||
+          compact.contains('ዝምበል');
+      if (stopCommand) {
+        await _stopReading();
+        if (mounted) {
+          setState(() => _voiceStatus = _am ? 'ማንበብ ቆሟል።' : 'Reading stopped.');
+        }
+        return;
+      }
+
+      final latestCommand = value.contains('latest message') ||
+          value.contains('last message') ||
+          value == 'read latest' ||
+          compact.contains('የመጨረሻውንመልዕክት') ||
+          compact.contains('የመጨረሻመልዕክት') ||
+          compact.contains('የመጨረሻውንአንብብ') ||
+          compact.contains('የመጨረሻመልእክት') ||
+          compact.contains('የመጨረሻውንመልእክት');
+      if (latestCommand) {
+        await _readMessagesAloud(latestOnly: true);
+        return;
+      }
+
+      final readAllCommand = value == 'read' ||
+          value.contains('read messages') ||
+          value.contains('read all messages') ||
+          value.contains('read conversation') ||
+          value.contains('read chat') ||
+          compact.contains('መልዕክቶችንአንብብ') ||
+          compact.contains('መልእክቶችንአንብብ') ||
+          compact.contains('መልዕክቶቼንአንብብ') ||
+          compact.contains('መልእክቶቼንአንብብ') ||
+          compact.contains('ውይይቱንአንብብ') ||
+          compact.contains('ቻቱንአንብብ');
+      if (readAllCommand) {
+        await _readMessagesAloud();
+        return;
+      }
+
+      final backCommand = value == 'back' ||
+          value == 'go back' ||
+          value == 'close chat' ||
+          compact == 'ተመለስ' ||
+          compact == 'ወደኋላ' ||
+          compact.contains('ወደኋላተመለስ');
+      if (backCommand) {
+        await _stopReading();
+        if (mounted) Navigator.of(context).pop();
+        return;
+      }
+
+      final helpCommand = value == 'help' ||
+          value == 'what can i say' ||
+          compact.contains('እርዳታ');
+      if (helpCommand) {
+        final help = _am
+            ? 'መልዕክቶችን አንብብ፣ የመጨረሻውን መልዕክት አንብብ፣ አቁም ወይም ተመለስ ይበሉ።'
+            : 'Say read messages, read the latest message, stop reading, or go back.';
+        setState(() => _voiceStatus = help);
+        _showMessage(help);
+        try {
+          await _speakAutomatically(help);
+        } catch (error) {
+          _showMessage('Speech playback failed: $error');
+        }
+        return;
+      }
+
+      final notUnderstood = _am
+          ? 'ትእዛዙን አልተረዳሁም። እርዳታ ይበሉ።'
+          : 'I did not understand that command. Say help for examples.';
+      setState(() {
+        _recognizedText = text;
+        _voiceStatus = notUnderstood;
+      });
+      _showMessage(notUnderstood);
+      try {
+        await _speakAutomatically(notUnderstood);
+      } catch (error) {
+        _showMessage('Speech playback failed: $error');
+      }
+    } finally {
+      _isProcessingVoiceCommand = false;
     }
   }
 
@@ -364,14 +650,24 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         ),
         actions: [
           IconButton(
+            tooltip: _isListening
+                ? (_am ? 'ማዳመጥ አቁም' : 'Stop listening')
+                : (_am ? 'በድምፅ ትእዛዝ ይስጡ' : 'Use voice commands'),
+            onPressed: _isInitializingSpeech ? null : _toggleVoiceInput,
+            icon: Icon(
+              _isInitializingSpeech
+                  ? Icons.hourglass_top
+                  : (_isListening ? Icons.mic : Icons.mic_none),
+              color: _isListening ? Colors.red : null,
+            ),
+          ),
+          IconButton(
             tooltip: _isSpeaking
                 ? (_am ? 'ማንበብ አቁም' : 'Stop reading')
                 : (_am ? 'መልዕክቶችን አንብብ' : 'Read messages aloud'),
             onPressed: _messages.isEmpty
                 ? null
-                : (_isSpeaking
-                    ? _stopReading
-                    : () => _readMessagesAloud()),
+                : (_isSpeaking ? _stopReading : () => _readMessagesAloud()),
             icon: Icon(
               _isSpeaking ? Icons.stop : Icons.volume_up,
             ),
@@ -401,6 +697,43 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
                 )
               : Column(
                   children: [
+                    if (_isListening ||
+                        _voiceStatus.isNotEmpty ||
+                        _recognizedText.isNotEmpty)
+                      Semantics(
+                        liveRegion: true,
+                        child: Container(
+                          width: double.infinity,
+                          margin: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+                          padding: const EdgeInsets.all(12),
+                          decoration: BoxDecoration(
+                            color: Theme.of(context)
+                                .colorScheme
+                                .secondaryContainer,
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                          child: Column(
+                            crossAxisAlignment: CrossAxisAlignment.start,
+                            children: [
+                              Text(
+                                _isListening
+                                    ? (_am ? 'እያዳመጥኩ ነው...' : 'Listening...')
+                                    : (_voiceStatus.isNotEmpty
+                                        ? _voiceStatus
+                                        : ''),
+                                style: Theme.of(context).textTheme.bodyMedium,
+                              ),
+                              if (_recognizedText.isNotEmpty) ...[
+                                const SizedBox(height: 4),
+                                Text(
+                                  _recognizedText,
+                                  style: Theme.of(context).textTheme.bodyLarge,
+                                ),
+                              ],
+                            ],
+                          ),
+                        ),
+                      ),
                     if (_speechError != null)
                       MaterialBanner(
                         content: Text(_speechError!),
@@ -531,6 +864,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   @override
   void dispose() {
     unawaited(_messagesSubscription?.cancel());
+    unawaited(_speech.stop());
     unawaited(_tts.stop());
     unawaited(_audioPlayer.dispose());
 
