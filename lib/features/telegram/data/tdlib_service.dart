@@ -205,6 +205,7 @@ class TdlibService {
   final Map<String, Completer<List<TelegramMessage>>> _pendingUnreadRequests =
       {};
   final Map<String, int> _pendingUserRequests = {};
+  final Map<String, Completer<TelegramMessage>> _pendingSendRequests = {};
   final Map<int, String> _userNames = {};
   final Map<int, Completer<void>> _userNameWaiters = {};
 
@@ -307,6 +308,16 @@ class TdlibService {
 
       if (type == 'error') {
         final message = json['message'] ?? 'Unknown Telegram error';
+        final extra = json['@extra'];
+
+        if (extra is String) {
+          final sendCompleter = _pendingSendRequests.remove(extra);
+          if (sendCompleter != null && !sendCompleter.isCompleted) {
+            sendCompleter.completeError(
+              StateError(message.toString()),
+            );
+          }
+        }
 
         debugPrint('VOICEMATE TDLib error: $message');
 
@@ -327,6 +338,11 @@ class TdlibService {
       // Handle requested message history.
       if (type == 'messages') {
         _handleMessagesResponse(json);
+      }
+
+      // A successful sendMessage request returns a message object.
+      if (type == 'message' && json['@extra'] is String) {
+        _handleSendMessageResponse(json);
       }
 
       if (type == 'user') {
@@ -517,6 +533,96 @@ class TdlibService {
     );
   }
 
+  /// Sends a plain-text message to an already-open Telegram chat.
+  ///
+  /// The caller must obtain explicit user confirmation before calling this.
+  /// If [replyToMessageId] is supplied, TDLib sends it as a reply.
+  Future<TelegramMessage> sendTextMessage({
+    required int chatId,
+    required String text,
+    int? replyToMessageId,
+  }) async {
+    final messageText = text.trim();
+    if (messageText.isEmpty) {
+      throw ArgumentError('Message text cannot be empty.');
+    }
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
+      throw StateError('Connect Telegram before sending a message.');
+    }
+
+    final extra =
+        'voicemate_send_${chatId}_${DateTime.now().microsecondsSinceEpoch}';
+    final completer = Completer<TelegramMessage>();
+    _pendingSendRequests[extra] = completer;
+
+    final request = <String, dynamic>{
+      '@type': 'sendMessage',
+      'chat_id': chatId,
+      'topic_id': null,
+      'options': null,
+      'reply_markup': null,
+      'input_message_content': {
+        '@type': 'inputMessageText',
+        'text': {
+          '@type': 'formattedText',
+          'text': messageText,
+          'entities': <dynamic>[],
+        },
+        'clear_draft': true,
+      },
+      '@extra': extra,
+    };
+
+    if (replyToMessageId != null && replyToMessageId > 0) {
+      request['reply_to'] = {
+        '@type': 'inputMessageReplyToMessage',
+        'message_id': replyToMessageId,
+        'quote': null,
+        'checklist_task_id': 0,
+      };
+    } else {
+      request['reply_to'] = null;
+    }
+
+    try {
+      TdPlugin.instance.tdSend(_clientId!, jsonEncode(request));
+      _setStatus('Sending Telegram message...');
+      return await completer.future.timeout(
+        const Duration(seconds: 30),
+        onTimeout: () {
+          _pendingSendRequests.remove(extra);
+          throw TimeoutException('Telegram did not confirm the message send.');
+        },
+      );
+    } catch (_) {
+      _pendingSendRequests.remove(extra);
+      rethrow;
+    }
+  }
+
+  void _handleSendMessageResponse(Map<String, dynamic> json) {
+    final extra = json['@extra'];
+    if (extra is! String) return;
+
+    final completer = _pendingSendRequests.remove(extra);
+    if (completer == null || completer.isCompleted) return;
+
+    try {
+      final message = TelegramMessage.fromMap(json);
+      final messages = _messagesByChat[message.chatId];
+      if (messages != null &&
+          !messages.any((existing) => existing.id == message.id)) {
+        messages.add(message);
+        messages.sort((a, b) => a.date.compareTo(b.date));
+        _publishMessages(message.chatId);
+      }
+      _setStatus('Telegram message sent.');
+      completer.complete(message);
+    } catch (error) {
+      completer.completeError(error);
+    }
+  }
+
   void _handleMessagesResponse(Map<String, dynamic> json) {
     final extra = json['@extra'];
     if (extra is! String) return;
@@ -569,6 +675,42 @@ class TdlibService {
     debugPrint(
       'VOICEMATE: Loaded ${parsed.length} messages for chat $chatId.',
     );
+  }
+
+  /// Marks the supplied messages as read after VoiceMate has finished
+  /// reading them aloud. Only the selected message IDs are marked as viewed.
+  void markMessagesAsRead({
+    required int chatId,
+    required List<int> messageIds,
+  }) {
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) return;
+    final ids = messageIds.where((id) => id > 0).toSet().toList();
+    if (ids.isEmpty) return;
+
+    TdPlugin.instance.tdSend(
+      _clientId!,
+      jsonEncode({
+        '@type': 'viewMessages',
+        'chat_id': chatId,
+        'message_ids': ids,
+        'source': null,
+        'force_read': true,
+      }),
+    );
+
+    // Update the local unread badge immediately; TDLib will later publish the
+    // authoritative updateChatReadInbox value from Telegram.
+    final existing = _chatCache[chatId];
+    if (existing != null) {
+      final updatedUnread = max(0, existing.unreadCount - ids.length);
+      final updatedRaw = Map<String, dynamic>.from(existing.rawData)
+        ..['unread_count'] = updatedUnread;
+      _chatCache[chatId] = existing.copyWith(
+        unreadCount: updatedUnread,
+        rawData: updatedRaw,
+      );
+      _publishChats();
+    }
   }
 
   /// Fetches incoming messages that are still unread in Telegram.
@@ -872,6 +1014,27 @@ class TdlibService {
           }
         }
       }
+    } else if (type == 'updateChatReadInbox') {
+      final id = (json['chat_id'] as num?)?.toInt();
+      if (id != null) {
+        final existing = _chatCache[id];
+        if (existing != null) {
+          final updatedRaw = Map<String, dynamic>.from(existing.rawData);
+          final lastReadId = json['last_read_inbox_message_id'];
+          final unreadCount = json['unread_count'];
+          if (lastReadId != null) {
+            updatedRaw['last_read_inbox_message_id'] = lastReadId;
+          }
+          if (unreadCount != null) {
+            updatedRaw['unread_count'] = unreadCount;
+          }
+          _chatCache[id] = existing.copyWith(
+            unreadCount: (unreadCount as num?)?.toInt() ?? existing.unreadCount,
+            rawData: updatedRaw,
+          );
+          _publishChats();
+        }
+      }
     } else if (type == 'updateChatPosition') {
       final id = (json['chat_id'] as num?)?.toInt();
 
@@ -994,6 +1157,12 @@ class TdlibService {
     }
     _pendingUnreadRequests.clear();
     _userNameWaiters.clear();
+    for (final completer in _pendingSendRequests.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(StateError('Telegram service was closed.'));
+      }
+    }
+    _pendingSendRequests.clear();
     _started = false;
   }
 }
