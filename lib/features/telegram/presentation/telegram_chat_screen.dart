@@ -18,6 +18,9 @@ class TelegramChatScreen extends StatefulWidget {
     required this.language,
     this.autoReadOnOpen = false,
     this.readLatestOnly = false,
+    this.startComposingMessage = false,
+    this.notificationMode = false,
+    this.notificationMessages = const <TelegramMessage>[],
     super.key,
   });
 
@@ -30,6 +33,9 @@ class TelegramChatScreen extends StatefulWidget {
 
   // If true, read only the latest message.
   final bool readLatestOnly;
+  final bool startComposingMessage;
+  final bool notificationMode;
+  final List<TelegramMessage> notificationMessages;
 
   @override
   State<TelegramChatScreen> createState() => _TelegramChatScreenState();
@@ -43,6 +49,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   final AudioPlayer _audioPlayer = AudioPlayer();
   final SpeechToText _speech = SpeechToText();
   final AmharicSpeechApi _amharicSpeechApi = AmharicSpeechApi();
+  final TextEditingController _messageController = TextEditingController();
 
   List<LocaleName> _availableLocales = [];
   bool _speechAvailable = false;
@@ -64,6 +71,13 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   bool _stopRequested = false;
   bool _englishTtsConfigured = false;
   bool _autoReadStarted = false;
+  bool _isComposingVoiceMessage = false;
+  bool _awaitingSendConfirmation = false;
+  bool _isSendingMessage = false;
+  String _pendingDraft = '';
+  TelegramMessage? _replyToMessage;
+  int _notificationIndex = 0;
+  bool _awaitingNotificationReplyChoice = false;
 
   String? _speechError;
 
@@ -83,6 +97,12 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     super.initState();
 
     _messages = widget.service.messagesForChat(widget.chat.id);
+    if (widget.startComposingMessage) {
+      _isComposingVoiceMessage = true;
+      _voiceStatus = _am
+          ? 'ማይክሮፎኑን ይጫኑና የሚልኩትን መልዕክት ይናገሩ።'
+          : 'Tap the microphone and dictate the message you want to send.';
+    }
 
     _messagesSubscription = widget.service.messagesStream.listen((messages) {
       if (!mounted) return;
@@ -106,11 +126,16 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         WidgetsBinding.instance.addPostFrameCallback((_) {
           if (!mounted) return;
 
-          unawaited(
-            _readMessagesAloud(
-              latestOnly: widget.readLatestOnly,
-            ),
-          );
+          if (widget.notificationMode &&
+              widget.notificationMessages.isNotEmpty) {
+            unawaited(_readNextNotificationMessage());
+          } else {
+            unawaited(
+              _readMessagesAloud(
+                latestOnly: widget.readLatestOnly,
+              ),
+            );
+          }
         });
       }
     });
@@ -118,12 +143,17 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     widget.service.openChat(widget.chat.id);
 
     unawaited(_configureTts());
+    if (widget.startComposingMessage) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(_speakAutomatically(_voiceStatus));
+      });
+    }
   }
 
   Future<void> _configureTts() async {
     try {
       await _tts.awaitSpeakCompletion(true);
-      await _tts.setSpeechRate(0.45);
+      await _tts.setSpeechRate(0.52);
       await _tts.setVolume(1.0);
       await _tts.setPitch(1.0);
     } catch (error) {
@@ -162,19 +192,54 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   }
 
   List<MapEntry<bool, String>> _splitMessageByLanguage(String text) {
+    // The regex finds runs of Ethiopic text and runs of non-Ethiopic text.
+    // Do NOT synthesize each Ethiopic word separately: that causes one HTTP
+    // request and one audio playback for every word, creating long pauses.
+    // Keep punctuation/spacing with the neighboring run and merge adjacent
+    // runs that use the same voice. A normal Amharic sentence therefore
+    // becomes one synthesis request.
     final segments = <MapEntry<bool, String>>[];
+    var pendingNeutral = '';
 
     for (final match in _languageSegmentPattern.allMatches(text)) {
-      final segment = match.group(0)?.trim() ?? '';
+      final raw = match.group(0) ?? '';
+      if (raw.isEmpty) continue;
 
-      if (segment.isEmpty) continue;
+      final hasAmharic = _containsAmharic(raw);
+      final hasLatinOrDigit = RegExp(r'[A-Za-z0-9]').hasMatch(raw);
 
-      segments.add(
-        MapEntry(_containsAmharic(segment), segment),
-      );
+      // Whitespace and punctuation alone do not require a voice switch.
+      if (!hasAmharic && !hasLatinOrDigit) {
+        if (segments.isNotEmpty) {
+          final previous = segments.removeLast();
+          segments.add(MapEntry(previous.key, '${previous.value}$raw'));
+        } else {
+          pendingNeutral += raw;
+        }
+        continue;
+      }
+
+      final isAmharic = hasAmharic;
+      final value = '$pendingNeutral$raw';
+      pendingNeutral = '';
+
+      if (segments.isNotEmpty && segments.last.key == isAmharic) {
+        final previous = segments.removeLast();
+        segments.add(MapEntry(isAmharic, '${previous.value}$value'));
+      } else {
+        segments.add(MapEntry(isAmharic, value));
+      }
     }
 
-    return segments;
+    if (pendingNeutral.isNotEmpty && segments.isNotEmpty) {
+      final previous = segments.removeLast();
+      segments.add(MapEntry(previous.key, '${previous.value}$pendingNeutral'));
+    }
+
+    return segments
+        .map((segment) => MapEntry(segment.key, segment.value.trim()))
+        .where((segment) => segment.value.isNotEmpty)
+        .toList();
   }
 
   Future<void> _speakAmharic(String text) async {
@@ -307,6 +372,71 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         });
       }
     }
+  }
+
+  Future<void> _readNextNotificationMessage() async {
+    if (!mounted || !widget.notificationMode) return;
+
+    if (_notificationIndex >= widget.notificationMessages.length) {
+      Navigator.of(context).pop(true);
+      return;
+    }
+
+    final message = widget.notificationMessages[_notificationIndex];
+    final content = message.text.trim().isEmpty
+        ? (_am ? 'የጽሑፍ ያልሆነ መልዕክት ደርሷል።' : 'You received a non-text message.')
+        : message.text.trim();
+
+    setState(() {
+      _isSpeaking = true;
+      _stopRequested = false;
+      _replyToMessage = message;
+      _awaitingNotificationReplyChoice = false;
+      _voiceStatus = _am
+          ? 'አዲስ መልዕክት ${_notificationIndex + 1} ከ ${widget.chat.title}።'
+          : 'New message ${_notificationIndex + 1} from ${widget.chat.title}.';
+    });
+
+    try {
+      await _speakAutomatically(content);
+      if (!mounted || _stopRequested) return;
+
+      // Mark this notification as read only after its audio has finished.
+      widget.service.markMessagesAsRead(
+        chatId: widget.chat.id,
+        messageIds: [message.id],
+      );
+
+      final prompt = _am
+          ? 'ለዚህ መልዕክት ምላሽ መስጠት ይፈልጋሉ? አዎ ወይም አይ ይበሉ።'
+          : 'Would you like to reply to this message? Say yes or no.';
+      setState(() {
+        _isSpeaking = false;
+        _awaitingNotificationReplyChoice = true;
+        _voiceStatus = prompt;
+      });
+      await _speakAutomatically(prompt);
+    } catch (error) {
+      if (!mounted) return;
+      setState(() {
+        _isSpeaking = false;
+        _speechError = error.toString();
+        _voiceStatus =
+            _am ? 'መልዕክቱን ማንበብ አልተቻለም።' : 'I could not read this notification.';
+      });
+      _showMessage(_voiceStatus);
+    }
+  }
+
+  Future<void> _continueNotificationQueue() async {
+    if (!widget.notificationMode || !mounted) return;
+    _notificationIndex++;
+    _awaitingNotificationReplyChoice = false;
+    _isComposingVoiceMessage = false;
+    _awaitingSendConfirmation = false;
+    _pendingDraft = '';
+    _messageController.clear();
+    await _readNextNotificationMessage();
   }
 
   Future<void> _stopReading() async {
@@ -521,6 +651,86 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       final value = text.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
       final compact = _compactVoiceText(text);
 
+      if (_awaitingNotificationReplyChoice) {
+        final yes = value == 'yes' ||
+            value == 'yeah' ||
+            value == 'yep' ||
+            value == 'sure' ||
+            value == 'okay' ||
+            value == 'ok' ||
+            compact == 'አዎ' ||
+            compact == 'እሺ' ||
+            compact == 'አዎን';
+        final no = value == 'no' ||
+            value == 'nope' ||
+            value == 'not now' ||
+            value == 'skip' ||
+            compact == 'አይ' ||
+            compact == 'አይደለም' ||
+            compact == 'አይአመሰግናለሁ';
+
+        if (yes) {
+          _awaitingNotificationReplyChoice = false;
+          _replyToMessage = widget.notificationMessages[_notificationIndex];
+          _isComposingVoiceMessage = true;
+          final prompt = _am
+              ? 'ምላሽዎን ለመናገር ማይክሮፎኑን ይጫኑ። ሲጨርሱ እንደገና ይጫኑ።'
+              : 'Tap the microphone and dictate your reply. Tap it again when you finish.';
+          setState(() => _voiceStatus = prompt);
+          await _speakAutomatically(prompt);
+          return;
+        }
+        if (no) {
+          await _continueNotificationQueue();
+          return;
+        }
+
+        final prompt = _am ? 'አዎ ወይም አይ ይበሉ።' : 'Please say yes or no.';
+        setState(() => _voiceStatus = prompt);
+        await _speakAutomatically(prompt);
+        return;
+      }
+
+      // While composing, the next recording is treated as message content,
+      // not as a command. It is only staged for review; it is not sent.
+      if (_isComposingVoiceMessage) {
+        _isComposingVoiceMessage = false;
+        await _prepareMessageDraft(text);
+        return;
+      }
+
+      if (_awaitingSendConfirmation) {
+        final confirm = value == 'confirm' ||
+            value == 'yes' ||
+            value == 'send it' ||
+            value == 'send' ||
+            compact == 'አረጋግጥ' ||
+            compact == 'አዎ' ||
+            compact == 'ላክ';
+        final cancel = value == 'cancel' ||
+            value == 'no' ||
+            value == 'discard' ||
+            compact == 'ሰርዝ' ||
+            compact == 'ተወው' ||
+            compact == 'አትላክ';
+
+        if (confirm) {
+          await _sendPendingMessage();
+          return;
+        }
+        if (cancel) {
+          _cancelPendingMessage();
+          return;
+        }
+
+        final prompt = _am
+            ? 'ለመላክ አረጋግጥ ይበሉ፣ ወይም ለመሰረዝ ሰርዝ ይበሉ።'
+            : 'Say confirm to send, or cancel to discard the message.';
+        setState(() => _voiceStatus = prompt);
+        await _speakAutomatically(prompt);
+        return;
+      }
+
       final stopCommand = value == 'stop' ||
           value == 'stop reading' ||
           value == 'be quiet' ||
@@ -563,6 +773,48 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         return;
       }
 
+      final replyCommand = value == 'reply' ||
+          value == 'reply to this' ||
+          value == 'reply to this message' ||
+          value == 'reply to the last message' ||
+          compact.contains('መልስ') ||
+          compact.contains('መልስስጥ');
+      final composeCommand = value == 'send message' ||
+          value == 'send a message' ||
+          value == 'compose message' ||
+          value == 'write message' ||
+          value == 'new message' ||
+          compact == 'መልዕክትላክ' ||
+          compact == 'መልእክትላክ' ||
+          compact == 'መልዕክትጻፍ' ||
+          compact == 'መልእክትጻፍ';
+      if (replyCommand || composeCommand) {
+        if (replyCommand) {
+          final target =
+              _replyToMessage ?? (_messages.isNotEmpty ? _messages.last : null);
+          if (target == null) {
+            final none = _am
+                ? 'ለመመለስ መልዕክት አልተገኘም።'
+                : 'There is no message to reply to yet.';
+            setState(() => _voiceStatus = none);
+            await _speakAutomatically(none);
+            return;
+          }
+          setState(() => _replyToMessage = target);
+        }
+        _isComposingVoiceMessage = true;
+        final prompt = replyCommand
+            ? (_am
+                ? 'ማይክሮፎኑን ይጫኑና ምላሽዎን ይናገሩ። ሲጨርሱ እንደገና ይጫኑ።'
+                : 'Tap the microphone to start recording your reply. Speak, then tap it again to finish.')
+            : (_am
+                ? 'ማይክሮፎኑን ይጫኑና የሚልኩትን መልዕክት ይናገሩ። ሲጨርሱ እንደገና ይጫኑ።'
+                : 'Tap the microphone to start recording your message. Speak, then tap it again to finish.');
+        setState(() => _voiceStatus = prompt);
+        await _speakAutomatically(prompt);
+        return;
+      }
+
       final backCommand = value == 'back' ||
           value == 'go back' ||
           value == 'close chat' ||
@@ -580,8 +832,8 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           compact.contains('እርዳታ');
       if (helpCommand) {
         final help = _am
-            ? 'መልዕክቶችን አንብብ፣ የመጨረሻውን መልዕክት አንብብ፣ አቁም ወይም ተመለስ ይበሉ።'
-            : 'Say read messages, read the latest message, stop reading, or go back.';
+            ? 'መልዕክቶችን አንብብ፣ የመጨረሻውን መልዕክት አንብብ፣ መልዕክት ላክ፣ መልስ ስጥ፣ አረጋግጥ፣ ሰርዝ፣ አቁም ወይም ተመለስ ይበሉ።'
+            : 'Say read messages, read the latest message, send message, reply, confirm, cancel, stop reading, or go back.';
         setState(() => _voiceStatus = help);
         _showMessage(help);
         try {
@@ -607,6 +859,127 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       }
     } finally {
       _isProcessingVoiceCommand = false;
+    }
+  }
+
+  Future<void> _prepareMessageDraft(String text) async {
+    final draft = text.trim();
+    if (draft.isEmpty) return;
+    setState(() {
+      _pendingDraft = draft;
+      _awaitingSendConfirmation = true;
+      _recognizedText = draft;
+      _voiceStatus =
+          _am ? 'የመልዕክት ረቂቅ ተዘጋጅቷል።' : 'Message draft is ready for review.';
+    });
+
+    final prompt = _am
+        ? 'የሚላከው መልዕክት፦ $draft። ለመላክ አረጋግጥ ይበሉ፣ ለመሰረዝ ሰርዝ ይበሉ።'
+        : 'Your message is: $draft. Say confirm to send it, or cancel to discard it.';
+    try {
+      await _speakAutomatically(prompt);
+    } catch (error) {
+      _showMessage('Speech playback failed: $error');
+    }
+  }
+
+  Future<void> _sendPendingMessage() async {
+    if (_pendingDraft.trim().isEmpty || _isSendingMessage) return;
+    setState(() {
+      _isSendingMessage = true;
+      _voiceStatus = _am ? 'መልዕክቱን በመላክ ላይ...' : 'Sending message...';
+    });
+
+    try {
+      await widget.service.sendTextMessage(
+        chatId: widget.chat.id,
+        text: _pendingDraft,
+        replyToMessageId: _replyToMessage?.id,
+      );
+      if (!mounted) return;
+      final success = _am ? 'መልዕክቱ ተልኳል።' : 'Message sent successfully.';
+      setState(() {
+        _pendingDraft = '';
+        _awaitingSendConfirmation = false;
+        _replyToMessage = null;
+        _messageController.clear();
+        _voiceStatus = success;
+      });
+      try {
+        await _speakAutomatically(success);
+      } catch (speechError) {
+        _showMessage('Message sent, but speech playback failed: $speechError');
+      }
+      if (widget.notificationMode && mounted) {
+        await _continueNotificationQueue();
+      }
+    } catch (error) {
+      if (!mounted) return;
+      final failure = _am
+          ? 'መልዕክቱን መላክ አልተቻለም። $error'
+          : 'The message could not be sent. $error';
+      setState(() => _voiceStatus = failure);
+      _showMessage(failure);
+      try {
+        await _speakAutomatically(failure);
+      } catch (_) {}
+    } finally {
+      if (mounted) setState(() => _isSendingMessage = false);
+    }
+  }
+
+  void _cancelPendingMessage() {
+    setState(() {
+      _pendingDraft = '';
+      _awaitingSendConfirmation = false;
+      _isComposingVoiceMessage = false;
+      _replyToMessage = null;
+      _messageController.clear();
+      _voiceStatus = _am ? 'መልዕክቱ ተሰርዟል።' : 'Message cancelled.';
+    });
+    unawaited(() async {
+      await _speakAutomatically(_voiceStatus);
+      if (widget.notificationMode && mounted) {
+        await _continueNotificationQueue();
+      }
+    }());
+  }
+
+  void _selectReplyTarget(TelegramMessage message) {
+    setState(() => _replyToMessage = message);
+    final prompt = _am
+        ? 'ለዚህ መልዕክት ምላሽ እየሰጡ ነው።'
+        : 'You are replying to the selected message.';
+    setState(() => _voiceStatus = prompt);
+    unawaited(_speakAutomatically(prompt));
+  }
+
+  Future<void> _sendTypedMessage() async {
+    final draft = _messageController.text.trim();
+    if (draft.isEmpty || _isSendingMessage) return;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text(_am ? 'መልዕክት ይላክ?' : 'Send this message?'),
+        content: Text(draft),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(dialogContext).pop(false),
+            child: Text(_am ? 'ሰርዝ' : 'Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(dialogContext).pop(true),
+            child: Text(_am ? 'አረጋግጥ እና ላክ' : 'Confirm and send'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed == true && mounted) {
+      setState(() {
+        _pendingDraft = draft;
+        _awaitingSendConfirmation = true;
+      });
+      await _sendPendingMessage();
     }
   }
 
@@ -679,185 +1052,308 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           ),
         ],
       ),
-      body: _isLoading && _messages.isEmpty
-          ? const Center(
-              child: CircularProgressIndicator(),
-            )
-          : _messages.isEmpty
-              ? Center(
-                  child: Padding(
-                    padding: const EdgeInsets.all(24),
-                    child: Text(
-                      _am
-                          ? 'በዚህ ውይይት ውስጥ መልዕክት አልተገኘም።'
-                          : 'No messages were found in this conversation.',
-                      textAlign: TextAlign.center,
-                    ),
+      bottomNavigationBar: SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 8, 12, 10),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              if (_replyToMessage != null)
+                Container(
+                  width: double.infinity,
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
+                  margin: const EdgeInsets.only(bottom: 8),
+                  decoration: BoxDecoration(
+                    color: Theme.of(context).colorScheme.secondaryContainer,
+                    borderRadius: BorderRadius.circular(10),
                   ),
-                )
-              : Column(
-                  children: [
-                    if (_isListening ||
-                        _voiceStatus.isNotEmpty ||
-                        _recognizedText.isNotEmpty)
-                      Semantics(
-                        liveRegion: true,
-                        child: Container(
-                          width: double.infinity,
-                          margin: const EdgeInsets.fromLTRB(12, 10, 12, 0),
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: Theme.of(context)
-                                .colorScheme
-                                .secondaryContainer,
-                            borderRadius: BorderRadius.circular(12),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text(
-                                _isListening
-                                    ? (_am ? 'እያዳመጥኩ ነው...' : 'Listening...')
-                                    : (_voiceStatus.isNotEmpty
-                                        ? _voiceStatus
-                                        : ''),
-                                style: Theme.of(context).textTheme.bodyMedium,
-                              ),
-                              if (_recognizedText.isNotEmpty) ...[
-                                const SizedBox(height: 4),
-                                Text(
-                                  _recognizedText,
-                                  style: Theme.of(context).textTheme.bodyLarge,
-                                ),
-                              ],
-                            ],
-                          ),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${_am ? 'ምላሽ ለ' : 'Replying to: '}${_replyToMessage!.senderName.isEmpty ? widget.chat.title : _replyToMessage!.senderName}: ${_replyToMessage!.text}',
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
                         ),
                       ),
-                    if (_speechError != null)
-                      MaterialBanner(
-                        content: Text(_speechError!),
-                        actions: [
-                          TextButton(
-                            onPressed: () {
-                              setState(() {
-                                _speechError = null;
-                              });
-                            },
-                            child: Text(_am ? 'ዝጋ' : 'Dismiss'),
+                      IconButton(
+                        tooltip: _am ? 'ምላሹን አጥፋ' : 'Clear reply',
+                        onPressed: () => setState(() => _replyToMessage = null),
+                        icon: const Icon(Icons.close),
+                      ),
+                    ],
+                  ),
+                ),
+              if (_awaitingSendConfirmation && _pendingDraft.isNotEmpty)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(12),
+                  margin: const EdgeInsets.only(bottom: 8),
+                  decoration: BoxDecoration(
+                    border: Border.all(
+                        color: Theme.of(context).colorScheme.outline),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(_am ? 'የመልዕክት ረቂቅ' : 'Message preview',
+                          style: Theme.of(context).textTheme.labelLarge),
+                      const SizedBox(height: 6),
+                      Text(_pendingDraft),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton(
+                              onPressed: _isSendingMessage
+                                  ? null
+                                  : _cancelPendingMessage,
+                              child: Text(_am ? 'ሰርዝ' : 'Cancel'),
+                            ),
+                          ),
+                          const SizedBox(width: 8),
+                          Expanded(
+                            child: FilledButton(
+                              onPressed: _isSendingMessage
+                                  ? null
+                                  : _sendPendingMessage,
+                              child:
+                                  Text(_am ? 'አረጋግጥ እና ላክ' : 'Confirm & send'),
+                            ),
                           ),
                         ],
                       ),
-                    if (_isSpeaking)
-                      Padding(
-                        padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
-                        child: Row(
-                          children: [
-                            const Icon(Icons.volume_up, size: 18),
-                            const SizedBox(width: 8),
-                            Expanded(
-                              child: Text(
-                                _am
-                                    ? 'መልዕክቶችን በማንበብ ላይ...'
-                                    : 'Reading messages aloud...',
-                              ),
+                    ],
+                  ),
+                ),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      controller: _messageController,
+                      minLines: 1,
+                      maxLines: 4,
+                      textInputAction: TextInputAction.newline,
+                      decoration: InputDecoration(
+                        hintText: _am ? 'መልዕክት ይጻፉ...' : 'Type a message...',
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(24),
+                        ),
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 16, vertical: 12),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  IconButton.filled(
+                    tooltip: _am ? 'መልዕክት ላክ' : 'Send message',
+                    onPressed: _isSendingMessage ? null : _sendTypedMessage,
+                    icon: _isSendingMessage
+                        ? const SizedBox(
+                            width: 20,
+                            height: 20,
+                            child: CircularProgressIndicator(strokeWidth: 2))
+                        : const Icon(Icons.send),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      body: GestureDetector(
+        behavior: HitTestBehavior.translucent,
+        onTap: _isInitializingSpeech || _isProcessingVoiceCommand
+            ? null
+            : _toggleVoiceInput,
+        child: _isLoading && _messages.isEmpty
+            ? const Center(
+                child: CircularProgressIndicator(),
+              )
+            : _messages.isEmpty
+                ? Center(
+                    child: Padding(
+                      padding: const EdgeInsets.all(24),
+                      child: Text(
+                        _am
+                            ? 'በዚህ ውይይት ውስጥ መልዕክት አልተገኘም።'
+                            : 'No messages were found in this conversation.',
+                        textAlign: TextAlign.center,
+                      ),
+                    ),
+                  )
+                : Column(
+                    children: [
+                      if (_isListening ||
+                          _voiceStatus.isNotEmpty ||
+                          _recognizedText.isNotEmpty)
+                        Semantics(
+                          liveRegion: true,
+                          child: Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.fromLTRB(12, 10, 12, 0),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: Theme.of(context)
+                                  .colorScheme
+                                  .secondaryContainer,
+                              borderRadius: BorderRadius.circular(12),
                             ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  _isListening
+                                      ? (_am ? 'እያዳመጥኩ ነው...' : 'Listening...')
+                                      : (_voiceStatus.isNotEmpty
+                                          ? _voiceStatus
+                                          : ''),
+                                  style: Theme.of(context).textTheme.bodyMedium,
+                                ),
+                                if (_recognizedText.isNotEmpty) ...[
+                                  const SizedBox(height: 4),
+                                  Text(
+                                    _recognizedText,
+                                    style:
+                                        Theme.of(context).textTheme.bodyLarge,
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
+                        ),
+                      if (_speechError != null)
+                        MaterialBanner(
+                          content: Text(_speechError!),
+                          actions: [
                             TextButton(
-                              onPressed: _stopReading,
-                              child: Text(_am ? 'አቁም' : 'Stop'),
+                              onPressed: () {
+                                setState(() {
+                                  _speechError = null;
+                                });
+                              },
+                              child: Text(_am ? 'ዝጋ' : 'Dismiss'),
                             ),
                           ],
                         ),
-                      ),
-                    Expanded(
-                      child: ListView.builder(
-                        reverse: true,
-                        padding: const EdgeInsets.symmetric(
-                          horizontal: 12,
-                          vertical: 16,
+                      if (_isSpeaking)
+                        Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
+                          child: Row(
+                            children: [
+                              const Icon(Icons.volume_up, size: 18),
+                              const SizedBox(width: 8),
+                              Expanded(
+                                child: Text(
+                                  _am
+                                      ? 'መልዕክቶችን በማንበብ ላይ...'
+                                      : 'Reading messages aloud...',
+                                ),
+                              ),
+                              TextButton(
+                                onPressed: _stopReading,
+                                child: Text(_am ? 'አቁም' : 'Stop'),
+                              ),
+                            ],
+                          ),
                         ),
-                        itemCount: _messages.length,
-                        itemBuilder: (context, index) {
-                          final message =
-                              _messages[_messages.length - 1 - index];
+                      Expanded(
+                        child: ListView.builder(
+                          reverse: true,
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 12,
+                            vertical: 16,
+                          ),
+                          itemCount: _messages.length,
+                          itemBuilder: (context, index) {
+                            final message =
+                                _messages[_messages.length - 1 - index];
 
-                          final outgoing = message.isOutgoing;
-                          final colors = Theme.of(context).colorScheme;
+                            final outgoing = message.isOutgoing;
+                            final colors = Theme.of(context).colorScheme;
 
-                          final bubbleColor = outgoing
-                              ? colors.primaryContainer
-                              : colors.surfaceContainerHighest;
+                            final bubbleColor = outgoing
+                                ? colors.primaryContainer
+                                : colors.surfaceContainerHighest;
 
-                          return Align(
-                            alignment: outgoing
-                                ? Alignment.centerRight
-                                : Alignment.centerLeft,
-                            child: ConstrainedBox(
-                              constraints: BoxConstraints(
-                                maxWidth:
-                                    MediaQuery.sizeOf(context).width * 0.82,
-                              ),
-                              child: Container(
-                                margin: const EdgeInsets.symmetric(
-                                  vertical: 5,
-                                ),
-                                padding: const EdgeInsets.symmetric(
-                                  horizontal: 13,
-                                  vertical: 9,
-                                ),
-                                decoration: BoxDecoration(
-                                  color: bubbleColor,
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                child: Column(
-                                  crossAxisAlignment: CrossAxisAlignment.end,
-                                  children: [
-                                    if (!outgoing &&
-                                        message.senderName.isNotEmpty)
-                                      Align(
-                                        alignment: Alignment.centerLeft,
-                                        child: Text(
-                                          message.senderName,
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .labelSmall
-                                              ?.copyWith(
-                                                color: colors.primary,
-                                                fontWeight: FontWeight.bold,
-                                              ),
-                                        ),
-                                      ),
-                                    Align(
-                                      alignment: Alignment.centerLeft,
-                                      child: SelectableText(
-                                        message.text.isEmpty
-                                            ? '(${message.contentType})'
-                                            : message.text,
-                                        style: Theme.of(context)
-                                            .textTheme
-                                            .bodyLarge,
-                                      ),
+                            return GestureDetector(
+                              onLongPress: () => _selectReplyTarget(message),
+                              child: Align(
+                                alignment: outgoing
+                                    ? Alignment.centerRight
+                                    : Alignment.centerLeft,
+                                child: ConstrainedBox(
+                                  constraints: BoxConstraints(
+                                    maxWidth:
+                                        MediaQuery.sizeOf(context).width * 0.82,
+                                  ),
+                                  child: Container(
+                                    margin: const EdgeInsets.symmetric(
+                                      vertical: 5,
                                     ),
-                                    if (_timeLabel(message.date).isNotEmpty)
-                                      Padding(
-                                        padding: const EdgeInsets.only(top: 4),
-                                        child: Text(
-                                          _timeLabel(message.date),
-                                          style: Theme.of(context)
-                                              .textTheme
-                                              .labelSmall,
+                                    padding: const EdgeInsets.symmetric(
+                                      horizontal: 13,
+                                      vertical: 9,
+                                    ),
+                                    decoration: BoxDecoration(
+                                      color: bubbleColor,
+                                      borderRadius: BorderRadius.circular(16),
+                                    ),
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.end,
+                                      children: [
+                                        if (!outgoing &&
+                                            message.senderName.isNotEmpty)
+                                          Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: Text(
+                                              message.senderName,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .labelSmall
+                                                  ?.copyWith(
+                                                    color: colors.primary,
+                                                    fontWeight: FontWeight.bold,
+                                                  ),
+                                            ),
+                                          ),
+                                        Align(
+                                          alignment: Alignment.centerLeft,
+                                          child: SelectableText(
+                                            message.text.isEmpty
+                                                ? '(${message.contentType})'
+                                                : message.text,
+                                            style: Theme.of(context)
+                                                .textTheme
+                                                .bodyLarge,
+                                          ),
                                         ),
-                                      ),
-                                  ],
+                                        if (_timeLabel(message.date).isNotEmpty)
+                                          Padding(
+                                            padding:
+                                                const EdgeInsets.only(top: 4),
+                                            child: Text(
+                                              _timeLabel(message.date),
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .labelSmall,
+                                            ),
+                                          ),
+                                      ],
+                                    ),
+                                  ),
                                 ),
                               ),
-                            ),
-                          );
-                        },
+                            );
+                          },
+                        ),
                       ),
-                    ),
-                  ],
-                ),
+                    ],
+                  ),
+      ),
     );
   }
 
@@ -867,6 +1363,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     unawaited(_speech.stop());
     unawaited(_tts.stop());
     unawaited(_audioPlayer.dispose());
+    _messageController.dispose();
 
     super.dispose();
   }
