@@ -59,6 +59,7 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isProcessingResult = false;
   bool _usingAmharicBackend = false;
   bool _telegramConnected = false;
+  bool _awaitingMessageRecipient = false;
   int _lastObservedUnreadTotal = 0;
   int _lastAnnouncedUnreadTotal = 0;
   Timer? _unreadAnnouncementTimer;
@@ -242,8 +243,8 @@ class _HomeScreenState extends State<HomeScreen> {
       if (mounted) {
         await _speakResponse(
           _am
-              ? 'ሰላም፣ ወደ VoiceMate እንኳን በደህና መጡ። ዛሬ በድምፅዎ ምን ላግዝዎ? ውይይቶቼን ክፈት፣ ያልተነበቡ መልዕክቶችን አንብብ፣ ቡድኖችን ክፈት ወይም ቅንብሮችን ክፈት ማለት ይችላሉ።'
-              : 'Hello, welcome back to VoiceMate. What can I help you with today? You can say open my chats, read my unread messages, open groups, or open settings. You can also use the quick access buttons on this screen.',
+              ? 'ሰላም፣ ወደ ቮይስሜት እንኳን በደህና መጡ። ትልቁ ማይክሮፎን በማያ መካከል ነው። አንድ ጊዜ ይንኩ፣ ትእዛዝዎን ይናገሩ፣ ሲጨርሱ እንደገና ይንኩ። ውይይቶቼን ክፈት፣ ያልተነበቡ መልዕክቶችን አንብብ፣ ቡድኖችን ክፈት ወይም ቅንብሮችን ክፈት ማለት ይችላሉ።'
+              : 'Hello, welcome back to VoiceMate. The large microphone button is in the center of the screen. Tap it once, speak your command, then tap it again to finish. You can also say open my chats, read my unread messages, open groups, or open settings, or use the Quick Access buttons.',
         );
       }
     } catch (error) {
@@ -506,162 +507,169 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
         child: SafeArea(
-          child: Center(
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 560),
-              child: Padding(
-                padding: const EdgeInsets.fromLTRB(24, 28, 24, 30),
-                child: Column(
-                  mainAxisAlignment: MainAxisAlignment.center,
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    _buildLanguageSelector(),
-                    const SizedBox(height: 12),
-                    _buildQuickAccess(),
-                    const SizedBox(height: 20),
-                    Text(
-                      _am ? 'ሰላም!' : 'Hello!',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 32,
-                        fontWeight: FontWeight.bold,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      _am
-                          ? 'ዛሬ በድምፅዎ ምን ላግዝዎ?'
-                          : 'What would you like me to help you with?',
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: mutedColor, fontSize: 16),
-                    ),
-                    const Spacer(),
-                    Center(
-                      child: Semantics(
-                        button: true,
-                        enabled: !_isInitializing,
-                        label: micLabel,
-                        hint: _am
-                            ? 'የVoiceMate ጥያቄዎን ለመናገር ይንኩ።'
-                            : 'Activate voice control and say what you want VoiceMate to do.',
-                        child: GestureDetector(
-                          excludeFromSemantics: true,
-                          onTap: _isInitializing ? null : _toggleListening,
-                          child: AnimatedContainer(
-                            duration: const Duration(milliseconds: 250),
-                            width: 190,
-                            height: 190,
-                            decoration: BoxDecoration(
-                              shape: BoxShape.circle,
-                              gradient: LinearGradient(
-                                begin: Alignment.topLeft,
-                                end: Alignment.bottomRight,
-                                colors: _isListening
-                                    ? const [
-                                        Color(0xFFFF626D),
-                                        Color(0xFFE73555)
-                                      ]
-                                    : const [
-                                        Color(0xFF5368FF),
-                                        Color(0xFF7049E9)
-                                      ],
-                              ),
-                              boxShadow: [
-                                BoxShadow(
-                                  color: (_isListening
-                                          ? const Color(0xFFFF5268)
-                                          : primaryColor)
-                                      .withValues(alpha: 0.42),
-                                  blurRadius: _isListening ? 40 : 34,
-                                  spreadRadius: 6,
-                                ),
-                              ],
-                              border: Border.all(
-                                color: Colors.white.withValues(alpha: 0.24),
-                                width: 4,
-                              ),
-                            ),
-                            child: Center(
-                              child: _isInitializing
-                                  ? const SizedBox(
-                                      width: 48,
-                                      height: 48,
-                                      child: CircularProgressIndicator(
-                                        color: Colors.white,
-                                        strokeWidth: 3,
-                                      ),
-                                    )
-                                  : Icon(
-                                      _isListening
-                                          ? Icons.stop_rounded
-                                          : Icons.mic_rounded,
-                                      color: Colors.white,
-                                      size: 84,
-                                    ),
-                            ),
-                          ),
-                        ),
-                      ),
-                    ),
-                    const SizedBox(height: 22),
-                    Text(
-                      _isInitializing
-                          ? (_am ? 'በመዘጋጀት ላይ...' : 'Getting ready...')
-                          : _isListening
-                              ? (_am ? 'እያዳመጥኩ ነው...' : 'Listening...')
-                              : micLabel,
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(
-                        color: Colors.white,
-                        fontSize: 20,
-                        fontWeight: FontWeight.w600,
-                      ),
-                    ),
-                    const SizedBox(height: 8),
-                    Text(
-                      _isListening
-                          ? (_am ? 'ትእዛዝዎን ይናገሩ።' : 'Speak your request now.')
-                          : (_am
-                              ? 'ውይይቶችን፣ መልዕክቶችን ወይም ቅንብሮችን በድምፅ ይቆጣጠሩ።'
-                              : 'Control chats, messages, and settings with your voice.'),
-                      textAlign: TextAlign.center,
-                      style: const TextStyle(color: mutedColor, fontSize: 13),
-                    ),
-                    const SizedBox(height: 28),
-                    _buildSuggestionCard(),
-                    if (_statusMessage.isNotEmpty) ...[
-                      const SizedBox(height: 14),
-                      Semantics(
-                        liveRegion: true,
-                        child: Text(
-                          _statusMessage,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: Colors.white70,
-                            fontSize: 13,
-                          ),
-                        ),
-                      ),
-                    ],
-                    if (_recognizedText.isNotEmpty) ...[
+          // The Home screen acts as a large voice-activation surface. Child
+          // controls such as the Quick Access chips and language chips keep
+          // their own tap handlers and therefore do not start the microphone.
+          child: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: _isInitializing ? null : _toggleListening,
+            child: Center(
+              child: ConstrainedBox(
+                constraints: const BoxConstraints(maxWidth: 560),
+                child: Padding(
+                  padding: const EdgeInsets.fromLTRB(24, 28, 24, 30),
+                  child: Column(
+                    mainAxisAlignment: MainAxisAlignment.center,
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      _buildLanguageSelector(),
                       const SizedBox(height: 12),
-                      Semantics(
-                        label: _am ? 'የታወቀው ንግግር' : 'Recognized speech',
-                        child: Text(
-                          _recognizedText,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                          textAlign: TextAlign.center,
-                          style: const TextStyle(
-                            color: mutedColor,
-                            fontSize: 12,
+                      _buildQuickAccess(),
+                      const SizedBox(height: 20),
+                      Text(
+                        _am ? 'ሰላም!' : 'Hello!',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 32,
+                          fontWeight: FontWeight.bold,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _am
+                            ? 'ዛሬ በድምፅዎ ምን ላግዝዎ?'
+                            : 'What would you like me to help you with?',
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: mutedColor, fontSize: 16),
+                      ),
+                      const Spacer(),
+                      Center(
+                        child: Semantics(
+                          button: true,
+                          enabled: !_isInitializing,
+                          label: micLabel,
+                          hint: _am
+                              ? 'ትልቁ ማይክሮፎን በማያ መካከል ነው። ይንኩ፣ ይናገሩ፣ ሲጨርሱ እንደገና ይንኩ።'
+                              : 'The large microphone is in the center. Tap once to speak and tap again to finish.',
+                          child: GestureDetector(
+                            excludeFromSemantics: true,
+                            onTap: _isInitializing ? null : _toggleListening,
+                            child: AnimatedContainer(
+                              duration: const Duration(milliseconds: 250),
+                              width: 190,
+                              height: 190,
+                              decoration: BoxDecoration(
+                                shape: BoxShape.circle,
+                                gradient: LinearGradient(
+                                  begin: Alignment.topLeft,
+                                  end: Alignment.bottomRight,
+                                  colors: _isListening
+                                      ? const [
+                                          Color(0xFFFF626D),
+                                          Color(0xFFE73555)
+                                        ]
+                                      : const [
+                                          Color(0xFF5368FF),
+                                          Color(0xFF7049E9)
+                                        ],
+                                ),
+                                boxShadow: [
+                                  BoxShadow(
+                                    color: (_isListening
+                                            ? const Color(0xFFFF5268)
+                                            : primaryColor)
+                                        .withValues(alpha: 0.42),
+                                    blurRadius: _isListening ? 40 : 34,
+                                    spreadRadius: 6,
+                                  ),
+                                ],
+                                border: Border.all(
+                                  color: Colors.white.withValues(alpha: 0.24),
+                                  width: 4,
+                                ),
+                              ),
+                              child: Center(
+                                child: _isInitializing
+                                    ? const SizedBox(
+                                        width: 48,
+                                        height: 48,
+                                        child: CircularProgressIndicator(
+                                          color: Colors.white,
+                                          strokeWidth: 3,
+                                        ),
+                                      )
+                                    : Icon(
+                                        _isListening
+                                            ? Icons.stop_rounded
+                                            : Icons.mic_rounded,
+                                        color: Colors.white,
+                                        size: 84,
+                                      ),
+                              ),
+                            ),
                           ),
                         ),
                       ),
+                      const SizedBox(height: 22),
+                      Text(
+                        _isInitializing
+                            ? (_am ? 'በመዘጋጀት ላይ...' : 'Getting ready...')
+                            : _isListening
+                                ? (_am ? 'እያዳመጥኩ ነው...' : 'Listening...')
+                                : micLabel,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 20,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 8),
+                      Text(
+                        _isListening
+                            ? (_am ? 'ትእዛዝዎን ይናገሩ።' : 'Speak your request now.')
+                            : (_am
+                                ? 'ውይይቶችን፣ መልዕክቶችን ወይም ቅንብሮችን በድምፅ ይቆጣጠሩ።'
+                                : 'Control chats, messages, and settings with your voice.'),
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(color: mutedColor, fontSize: 13),
+                      ),
+                      const SizedBox(height: 28),
+                      _buildSuggestionCard(),
+                      if (_statusMessage.isNotEmpty) ...[
+                        const SizedBox(height: 14),
+                        Semantics(
+                          liveRegion: true,
+                          child: Text(
+                            _statusMessage,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: Colors.white70,
+                              fontSize: 13,
+                            ),
+                          ),
+                        ),
+                      ],
+                      if (_recognizedText.isNotEmpty) ...[
+                        const SizedBox(height: 12),
+                        Semantics(
+                          label: _am ? 'የታወቀው ንግግር' : 'Recognized speech',
+                          child: Text(
+                            _recognizedText,
+                            maxLines: 2,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: const TextStyle(
+                              color: mutedColor,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ),
+                      ],
+                      const Spacer(),
                     ],
-                    const Spacer(),
-                  ],
+                  ),
                 ),
               ),
             ),
@@ -853,6 +861,10 @@ class _HomeScreenState extends State<HomeScreen> {
     if (value.isEmpty) return null;
 
     final englishPatterns = <RegExp>[
+      RegExp(
+          r"^(?:please\s+)?read\s+(?:the\s+)?latest\s+message\s+in\s+(?:the\s+)?(.+)$"),
+      RegExp(r"^(?:please\s+)?read\s+latest\s+message\s+from\s+(.+)$"),
+      RegExp(r"^(?:please\s+)?read\s+(.+?)['’]s\s+latest\s+message$"),
       RegExp(r"^(?:please\s+)?open\s+(?:the\s+)?chat\s+with\s+(.+)$"),
       RegExp(r"^(?:please\s+)?open\s+(.+?)['’]s\s+(?:chat|conversation)$"),
       RegExp(r"^(?:please\s+)?open\s+(.+?)\s+(?:chat|conversation)$"),
@@ -877,17 +889,186 @@ class _HomeScreenState extends State<HomeScreen> {
     //   የAsterን ውይይት ክፈት
     //   የማር ቻት አንብብ
     final amharicMatch = RegExp(
-      r'^የ(.+?)\s*(?:ቻት|ቻቶች|ውይይት|መልዕክት)\s*(?:ክፈት|ክፈቺ|ክፈቱ|አንብብ|አሳይ)$',
-    ).firstMatch(value);
+          r'^የ(.+?)\s*(?:ቻት|ቻቶች|ውይይት|መልዕክት)\s*(?:ክፈት|ክፈቺ|ክፈቱ|አንብብ|አሳይ)$',
+        ).firstMatch(value) ??
+        RegExp(r'^የ(.+?)ን?\s*የመጨረሻውን\s*መልዕክት\s*አንብብ$').firstMatch(value);
 
     if (amharicMatch != null) {
       var name = (amharicMatch.group(1) ?? '').trim();
       // The suffix ን is the Amharic object marker in "የማርን".
       name = name.replaceFirst(RegExp(r'ን$'), '').trim();
+      // Do not mistake a generic group-message command for a person's name.
+      if (['ቡድን', 'ቡድኖች', 'ግሩፕ'].contains(name)) return null;
       if (name.isNotEmpty) return name;
     }
 
     return null;
+  }
+
+  /// Contacts-page search phrases are intentionally separate from message
+  /// reading phrases. Examples: "find Aster", "find contact named Aster",
+  /// "search for contact Aster", and their Amharic equivalents.
+  String? _extractContactSearchQuery(String spokenText) {
+    final value = spokenText
+        .toLowerCase()
+        .replaceAll('’', "'")
+        .replaceAll(RegExp(r'[፣።፡፦,!.?;:]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    if (value.isEmpty) return null;
+
+    final englishPatterns = <RegExp>[
+      RegExp(
+          r'^(?:please\s+)?find\s+(?:the\s+)?contact\s+(?:named\s+|called\s+)?(.+)$'),
+      RegExp(r'^(?:please\s+)?find\s+(?:a\s+)?contact\s+named\s+(.+)$'),
+      RegExp(r'^(?:please\s+)?find\s+(.+)$'),
+      RegExp(
+          r'^(?:please\s+)?search\s+(?:for\s+)?(?:the\s+)?contact\s+(?:named\s+|called\s+)?(.+)$'),
+      RegExp(r'^(?:please\s+)?search\s+(?:for\s+)?(.+)$'),
+      RegExp(r'^(?:please\s+)?look\s+for\s+(?:the\s+)?(?:contact\s+)?(.+)$'),
+      RegExp(r'^(?:please\s+)?locate\s+(?:the\s+)?(?:contact\s+)?(.+)$'),
+      RegExp(
+          r'^(?:please\s+)?show\s+me\s+(?:the\s+)?contact\s+(?:named\s+)?(.+)$'),
+    ];
+    for (final pattern in englishPatterns) {
+      final match = pattern.firstMatch(value);
+      final name = match?.group(1)?.trim();
+      if (name != null &&
+          name.isNotEmpty &&
+          !['contacts', 'my contacts', 'contact', 'a contact'].contains(name)) {
+        return name.replaceAll(RegExp(r"['’]s$"), '').trim();
+      }
+    }
+
+    final amharicPatterns = <RegExp>[
+      RegExp(r'^(.+?)ን?\s*(?:የሚባል\s*)?እውቂያ\s*(?:ፈልግ|አግኝ|ፈልጊ)$'),
+      RegExp(r'^የ(.+?)\s*እውቂያ\s*(?:ፈልግ|አግኝ)$'),
+      RegExp(r'^እውቂያ\s*(?:የሚባል\s*)?(.+?)\s*(?:ፈልግ|አግኝ)$'),
+      RegExp(r'^እውቂያ(?:ውን)?\s*ፈልግ\s+(.+)$'),
+      RegExp(r'^(.+?)ን?\s*(?:ፈልግ|አግኝ)$'),
+      RegExp(r'^(.+?)\s*የሚባል\s*እውቂያ\s*(?:ፈልግ|አግኝ)$'),
+    ];
+    for (final pattern in amharicPatterns) {
+      final match = pattern.firstMatch(value);
+      var name = match?.group(1)?.trim() ?? '';
+      name = name.replaceFirst(RegExp(r'^የ'), '').trim();
+      name = name.replaceFirst(RegExp(r'ን$'), '').trim();
+      if (name.isNotEmpty &&
+          !['እውቂያ', 'እውቂያዎች', 'ኮንታክት', 'ኮንታክቶች'].contains(name)) {
+        return name;
+      }
+    }
+    return null;
+  }
+
+  bool _isListContactsCommand(String spokenText) {
+    final normalized = spokenText
+        .toLowerCase()
+        .replaceAll(RegExp(r'[፣።፡፦,!.?;:]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final compact = normalized.replaceAll(' ', '');
+    const english = <String>{
+      'list contacts',
+      'list my contacts',
+      'show contacts',
+      'show my contacts',
+      'display contacts',
+      'display my contacts',
+      'my contacts',
+      'contacts list',
+    };
+    return english.contains(normalized) ||
+        compact.contains('እውቂያዎቼንዘርዝር') ||
+        compact.contains('እውቂያዎቼንአሳይ') ||
+        compact.contains('እውቂያዎችንዘርዝር') ||
+        compact.contains('እውቂያዎችንአሳይ') ||
+        compact.contains('የእኔንእውቂያዎችአሳይ') ||
+        compact.contains('ኮንታክቶቼንዘርዝር');
+  }
+
+  Future<void> _handleListContacts() async {
+    if (!_telegramConnected) {
+      _showConnectFirstMessage();
+      return;
+    }
+    try {
+      await _telegramService.refreshChats();
+      if (!mounted) return;
+      setState(() => _telegramChats = _telegramService.currentChats);
+    } catch (error) {
+      _setStatus(_am ? 'እውቂያዎችን ማደስ አልተቻለም።' : 'Could not refresh contacts.');
+      return;
+    }
+
+    final contacts = _chatsForPage(_VoiceMatePage.contacts);
+    if (contacts.isEmpty) {
+      _setStatus(_am ? 'ምንም እውቂያ አልተገኘም።' : 'No contacts were found.');
+      return;
+    }
+    final names = contacts
+        .map((chat) => chat.title.trim())
+        .where((name) => name.isNotEmpty)
+        .toList();
+    final announcement = _am
+        ? '${names.length} እውቂያዎች አሉዎት። ${names.join('፣ ')}። አንዱን ለመክፈት እውቂያ ፈልግ ከዚያ ስሙን ይናገሩ።'
+        : 'You have ${names.length} contacts: ${names.join(', ')}. To open one, say find contact followed by the contact name.';
+    _setStatus(announcement);
+  }
+
+  Future<void> _handleFindContact(String spokenName) async {
+    if (!_telegramConnected) {
+      _showConnectFirstMessage();
+      return;
+    }
+    if (_telegramChats.isEmpty) {
+      try {
+        await _telegramService.refreshChats();
+        if (!mounted) return;
+        setState(() => _telegramChats = _telegramService.currentChats);
+      } catch (error) {
+        _setStatus(_am ? 'እውቂያዎችን ማደስ አልተቻለም።' : 'Could not refresh contacts.');
+        return;
+      }
+    }
+
+    final contacts =
+        _telegramChats.where((chat) => !_isGroupChat(chat)).toList();
+    final query = spokenName.trim().toLowerCase();
+    final matches = contacts.where((chat) {
+      final title = chat.title.trim().toLowerCase();
+      return title == query || title.contains(query) || query.contains(title);
+    }).toList();
+
+    if (matches.isEmpty) {
+      _setStatus(_am
+          ? '$spokenName የሚባል እውቂያ አልተገኘም። ሌላ ስም ይሞክሩ።'
+          : 'I could not find a contact named $spokenName. Try another name.');
+      return;
+    }
+
+    TelegramChat? selected;
+    final exact = matches
+        .where((chat) => chat.title.trim().toLowerCase() == query)
+        .toList();
+    if (exact.length == 1) {
+      selected = exact.first;
+    } else if (matches.length == 1) {
+      selected = matches.first;
+    } else {
+      selected = await _chooseChat(
+        chats: matches,
+        title: _am ? 'የትኛውን እውቂያ ይፈልጋሉ?' : 'Which contact did you mean?',
+      );
+    }
+    if (!mounted || selected == null) return;
+
+    _setStatus(_am
+        ? '${selected.title} ተገኝቷል። ውይይቱን እከፍታለሁ።'
+        : 'Found ${selected.title}. Opening the conversation.');
+    await _responseSpeechFuture;
+    if (!mounted) return;
+    _openChat(selected, autoRead: true, readLatestOnly: true);
   }
 
   bool _isReadUnreadCommand(String spokenText) {
@@ -931,9 +1112,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
     if (count <= 0) return;
 
+    _pendingNavigationPage ??= _VoiceMatePage.unread;
     await _speakResponse(_am
-        ? 'አዲስ ያልተነበቡ መልዕክቶች አሉዎት። እንዲያነብልዎ ይጠይቁኝ።'
-        : 'You have new unread messages. Ask me to read new messages.');
+        ? 'አዲስ መልዕክቶች አሉዎት። እነሱን ከፍቼ ለማንበብ አዎ ይበሉ።'
+        : 'You have new messages. Say yes and I will open and read them.');
   }
 
   Future<void> _readAllUnreadMessages() async {
@@ -943,15 +1125,16 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     _setStatus(
-        _am ? 'አዲስ መልዕክቶችዎን በመፈለግ ላይ...' : 'Checking your unread messages...');
+      _am ? 'አዲስ መልዕክቶችዎን በመፈለግ ላይ...' : 'Checking your new notifications...',
+    );
+
     try {
-      if (_telegramChats.isEmpty) {
-        await _telegramService.refreshChats();
-        if (!mounted) return;
-        setState(() {
-          _telegramChats = _telegramService.currentChats;
-        });
-      }
+      await _telegramService.refreshChats();
+      if (!mounted) return;
+      setState(() {
+        _telegramChats = _telegramService.currentChats;
+      });
+
       final messages = await _telegramService.getUnreadMessages();
       if (!mounted) return;
 
@@ -962,35 +1145,86 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
-      _setStatus(_am
-          ? '${messages.length} ያልተነበቡ መልዕክቶች አሉዎት። እነሆ።'
-          : 'You have ${messages.length} unread messages. I will read them now.');
+      // Keep messages grouped by contact while preserving their chronological
+      // order. Each contact is opened once; all of that contact's notifications
+      // are handled one at a time in the chat screen.
+      final grouped = <int, List<TelegramMessage>>{};
+      for (final message in messages) {
+        if (message.isOutgoing) continue;
+        grouped.putIfAbsent(message.chatId, () => <TelegramMessage>[]);
+        grouped[message.chatId]!.add(message);
+      }
+
+      if (grouped.isEmpty) {
+        _setStatus(
+            _am ? 'አዲስ የገቢ መልዕክት የለም።' : 'There are no new incoming messages.');
+        return;
+      }
+
+      final totalMessages = grouped.values.fold<int>(
+        0,
+        (total, batch) => total + batch.length,
+      );
+      final intro = _am
+          ? '$totalMessages አዲስ መልዕክቶች ከ ${grouped.length} እውቂያዎች ደርሰዋል። እያንዳንዱን በተራ እነብባለሁ።'
+          : 'You have $totalMessages new messages from ${grouped.length} contacts. I will read them one contact at a time.';
+      _setStatus(intro);
       await _responseSpeechFuture;
 
-      for (final message in messages) {
+      var stoppedEarly = false;
+      for (final entry in grouped.entries) {
         if (!mounted) return;
-        final sender = message.senderName.trim().isEmpty
-            ? (_am ? 'ያልታወቀ ላኪ' : 'Unknown sender')
-            : message.senderName.trim();
-        final content = message.text.trim().isEmpty
-            ? (_am ? 'የጽሑፍ ያልሆነ መልዕክት' : 'A non-text message')
-            : message.text.trim();
-        _setStatus(_am
-            ? 'ከ $sender የተላከ መልዕክት። $content'
-            : 'Message from $sender. $content');
+        final matchingChats =
+            _telegramChats.where((item) => item.id == entry.key).toList();
+        if (matchingChats.isEmpty) continue;
+        final chat = matchingChats.first;
+
+        final opening = _am
+            ? '${chat.title} ጋር ያለውን ውይይት እከፍታለሁ። ${entry.value.length} አዲስ መልዕክቶች አሉ።'
+            : 'Opening ${chat.title}. There ${entry.value.length == 1 ? 'is' : 'are'} ${entry.value.length} new ${entry.value.length == 1 ? 'message' : 'messages'}.';
+        _setStatus(opening);
         await _responseSpeechFuture;
+        if (!mounted) return;
+
+        final completed = await Navigator.of(context).push<bool>(
+          MaterialPageRoute<bool>(
+            builder: (_) => TelegramChatScreen(
+              chat: chat,
+              service: _telegramService,
+              language: widget.language,
+              autoReadOnOpen: true,
+              notificationMode: true,
+              notificationMessages:
+                  List<TelegramMessage>.unmodifiable(entry.value),
+            ),
+          ),
+        );
+        if (!mounted) return;
+        if (completed != true) {
+          stoppedEarly = true;
+          break;
+        }
+
+        // TDLib publishes updateChatReadInbox after viewMessages. Refresh the
+        // local list so messages already read disappear from Unread Messages.
+        await _telegramService.refreshChats();
+        if (!mounted) return;
+        setState(() {
+          _telegramChats = _telegramService.currentChats;
+        });
       }
 
-      if (mounted) {
-        _setStatus(_am
-            ? 'የያልተነበቡ መልዕክቶች ንባብ ተጠናቋል።'
-            : 'Finished reading your unread messages.');
-      }
+      if (!mounted) return;
+      _setStatus(stoppedEarly
+          ? (_am ? 'የማሳወቂያ ንባቡን አቁመዋል።' : 'Notification review stopped.')
+          : (_am
+              ? 'ሁሉም አዲስ መልዕክቶች ተነብበዋል።'
+              : 'You have finished reviewing your new notifications.'));
     } catch (error) {
       if (!mounted) return;
       _setStatus(_am
-          ? 'ያልተነበቡ መልዕክቶችን ማንበብ አልተቻለም።'
-          : 'I could not load your unread messages. Please try again.');
+          ? 'አዲስ መልዕክቶችን ማንበብ አልተቻለም።'
+          : 'I could not process your new notifications. Please try again.');
       debugPrint('VOICEMATE unread-message error: $error');
     }
   }
@@ -1066,6 +1300,7 @@ class _HomeScreenState extends State<HomeScreen> {
             onChatSelected: (chat) =>
                 _openChat(chat, autoRead: true, readLatestOnly: true),
             onMicPressed: () => _beginPageVoiceNavigation(page: page),
+            onPageOpened: () => _announcePageVoiceNavigation(page),
             onRefresh: () async {
               await _telegramService.refreshChats();
               if (mounted) {
@@ -1108,48 +1343,59 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
     );
+    Future<void>.delayed(const Duration(milliseconds: 450), () {
+      if (mounted) _announcePageVoiceNavigation(_VoiceMatePage.settings);
+    });
   }
 
   String _pageVoicePrompt(_VoiceMatePage page) {
     switch (page) {
       case _VoiceMatePage.chats:
         return _am
-            ? 'ውይይቶች ገጽ ላይ ነዎት። ምን ላድርግ? የAsterን ውይይት ክፈት፣ መልዕክቶችን አንብብ፣ የመጨረሻውን መልዕክት አንብብ፣ ያልተነበቡን አሳይ ወይም እርዳታ በል።'
-            : 'You are on Chats. Say open a contact’s chat, read messages, read the latest message, show unread messages, or help.';
+            ? 'ውይይቶች ገጽ ላይ ነዎት። የሰውን ስም ከዚያ ቻት ክፈት ይበሉ፣ ወይም የመጨረሻውን መልዕክት አንብብ፣ ያልተነበቡን አንብብ፣ ውይይቶቼን አሳይ ወይም እርዳታ ይበሉ።'
+            : 'You are on Chats. Say open [contact name] chat, read the latest message, read unread messages, show my chats, or help.';
       case _VoiceMatePage.unread:
         return _am
-            ? 'ያልተነበቡ ገጽ ላይ ነዎት። አዲስ መልዕክቶችን አንብብ፣ ማሳወቂያዎቼን አንብብ ወይም ወደ ውይይቶች ሂድ ይበሉ።'
-            : 'You are on Unread Messages. Say read new messages, read notifications, or go to chats.';
+            ? 'ያልተነበቡ መልዕክቶች ገጽ ላይ ነዎት። አዲስ ወይም ያልተነበቡ መልዕክቶችን አንብብ፣ ወደ ውይይቶች ሂድ፣ ወደ መነሻ ተመለስ ወይም እርዳታ ይበሉ።'
+            : 'You are on Unread Messages. Say read new messages, read unread messages, go to chats, go home, or help.';
       case _VoiceMatePage.groups:
         return _am
-            ? 'ቡድኖች ገጽ ላይ ነዎት። ቡድን ክፈት፣ የቡድን መልዕክቶችን አንብብ፣ ወደ ውይይቶች ሂድ ወይም እርዳታ በል።'
-            : 'You are on Groups. Say open a group, read group messages, go to chats, go home, or help.';
+            ? 'ቡድኖች ገጽ ላይ ነዎት። ቡድኖቼን ዘርዝር ወይም ቡድኖቼን አሳይ ይበሉ። ቡድን ለመክፈት ስሙን ከዚያ ክፈት ይበሉ፣ ወይም የቡድን መልዕክቶችን አንብብ ይበሉ።'
+            : 'You are on Groups. Say list my groups or show my groups. To open one, say open followed by its name. You can also say read group messages to open the most recently active group and read its latest message.';
       case _VoiceMatePage.contacts:
         return _am
-            ? 'እውቂያዎች ገጽ ላይ ነዎት። ሰውን በስም ፈልግ፣ ውይይቱን ክፈት፣ ወደ ውይይቶች ሂድ ወይም እርዳታ በል።'
-            : 'You are on Contacts. Say find a person, open their chat, go to chats, go home, or help.';
+            ? 'እውቂያዎች ገጽ ላይ ነዎት። እውቂያ ፈልግ ከዚያ የእውቂያውን ስም ይናገሩ። ወይም እውቂያዎቼን ዘርዝር ይበሉ።'
+            : 'You are on Contacts. Say find contact, followed by the real contact name, for example, find contact [name]. You can also say list contacts or show my contacts.';
       case _VoiceMatePage.settings:
         return _am
-            ? 'ቅንብሮች ገጽ ላይ ነዎት። ወደ አማርኛ ቀይር ወይም ወደ እንግሊዝኛ ቀይር ይበሉ።'
+            ? 'ቅንብሮች ገጽ ላይ ነዎት። ወደ አማርኛ ቀይር፣ ወደ እንግሊዝኛ ቀይር፣ ወይም ወደ መነሻ ተመለስ ይበሉ።'
             : 'You are on Settings. Say switch to Amharic, switch to English, go home, or help.';
     }
+  }
+
+  void _announcePageVoiceNavigation(_VoiceMatePage page) {
+    final announcement = _am
+        ? '${_pageTitle(page)} ገጽ ተከፍቷል። ትልቁ የድምፅ መቆጣጠሪያ ቁልፍ ከታች በቀኝ በኩል ነው። አንድ ጊዜ ይንኩ፣ መመሪያውን ያዳምጡ፣ ትእዛዝዎን ይናገሩ፣ ከዚያ እንደገና ይንኩ።'
+        : '${_pageTitle(page)} page opened. The large Voice Navigation button is at the bottom right. You can also tap an open area of this page, away from buttons and list items, to start voice navigation. Tap again to finish.';
+    _setStatus(announcement);
   }
 
   Future<void> _beginPageVoiceNavigation({
     required _VoiceMatePage page,
   }) async {
     if (_isInitializing) return;
+    if (_listeningForNavigation &&
+        _voicePageContext == page &&
+        _recognizedText.trim().isNotEmpty) {
+      await _toggleListening();
+      return;
+    }
     if (_isListening) {
       await _toggleListening();
       return;
     }
 
     _voicePageContext = page;
-    if (page != _VoiceMatePage.settings && _chatsForPage(page).isEmpty) {
-      _listeningForNavigation = false;
-      _setStatus(_emptyPageMessage(page));
-      return;
-    }
     _listeningForNavigation = true;
     _recognizedText = '';
     _setStatus(_pageVoicePrompt(page));
@@ -1174,9 +1420,66 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
+    // The Unread page is for reviewing unread messages only; it must not
+    // interpret "open [contact name]" as a page command.
+    if (page == _VoiceMatePage.unread) {
+      final namedChatQuery = _extractNamedChatQuery(spokenText);
+      final simpleOpenMatch =
+          RegExp(r'^(?:please\s+)?open\s+(?:the\s+)?(.+)$').firstMatch(value);
+      final simpleOpenTarget = simpleOpenMatch?.group(1)?.trim() ?? '';
+      final amharicOpenMatch = RegExp(
+        r'^(.+?)ን?\s*(?:ቻት|ውይይት)?\s*ክፈት$',
+      ).firstMatch(value);
+      final amharicOpenTarget = (amharicOpenMatch?.group(1) ?? '')
+          .replaceFirst(RegExp(r'ን$'), '')
+          .trim();
+      final genericOpenTargets = {
+        'my chats',
+        'chats',
+        'my groups',
+        'groups',
+        'contacts',
+        'my contacts',
+        'settings',
+        'home',
+        'unread',
+        'unread messages',
+        'messages',
+      };
+      final asksToOpenNamedContact = namedChatQuery != null ||
+          (simpleOpenTarget.isNotEmpty &&
+              !genericOpenTargets.contains(simpleOpenTarget)) ||
+          (amharicOpenTarget.isNotEmpty &&
+              !['ቡድን', 'ቡድኖች', 'ውይይቶች', 'ቻቶች', 'እውቂያዎች']
+                  .contains(amharicOpenTarget));
+      if (asksToOpenNamedContact) {
+        _setStatus(_am
+            ? 'በዚህ ገጽ ላይ ያልተነበቡ መልዕክቶችን ብቻ ማንበብ ይችላሉ። እውቂያ ለመክፈት ወደ እውቂያዎች ገጽ ይሂዱ።'
+            : 'This page is for unread messages. Go to Contacts or Chats to open a named contact.');
+        return;
+      }
+    }
+
+    if (page == _VoiceMatePage.contacts) {
+      if (_isListContactsCommand(spokenText)) {
+        await _handleListContacts();
+        return;
+      }
+      final contactQuery = _extractContactSearchQuery(spokenText);
+      if (contactQuery != null) {
+        await _handleFindContact(contactQuery);
+        return;
+      }
+    }
+
     final namedChatQuery = _extractNamedChatQuery(spokenText);
-    if (namedChatQuery != null) {
+    if (namedChatQuery != null && page != _VoiceMatePage.unread) {
       await _handleOpenNamedChat(namedChatQuery);
+      return;
+    }
+
+    if (page == _VoiceMatePage.groups &&
+        await _handleGroupsPageCommand(spokenText, allowSimpleName: true)) {
       return;
     }
 
@@ -1247,18 +1550,248 @@ class _HomeScreenState extends State<HomeScreen> {
             : 'There are no conversations available on this page.');
         return;
       }
-      final selected = await _chooseChat(
-        chats: available,
-        title: _am ? 'ውይይት ይምረጡ' : 'Choose a conversation',
-      );
-      if (!mounted || selected == null) return;
-      _openChat(selected, autoRead: true, readLatestOnly: wantsLatest);
+      final selected = _mostRecentlyActiveChat(available);
+      if (selected == null) return;
+      _setStatus(_am
+          ? '${selected.title} ውይይት እከፍታለሁ። የመጨረሻውን መልዕክት አነባለሁ።'
+          : 'Opening the most recently active conversation, ${selected.title}, and reading its latest message.');
+      await _responseSpeechFuture;
+      if (!mounted) return;
+      _openChat(selected, autoRead: true, readLatestOnly: true);
       return;
     }
 
     _setStatus(_am
         ? 'ትእዛዙን አልተረዳሁም። እርዳታ ይበሉ።'
         : 'I did not understand that page command. Say help for examples.');
+  }
+
+  Future<bool> _handleGroupsPageCommand(
+    String spokenText, {
+    bool allowSimpleName = false,
+  }) async {
+    final normalized = spokenText
+        .toLowerCase()
+        .replaceAll('’', "'")
+        .replaceAll(RegExp(r'[፣።፡፦,!.?;:]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final compact = normalized.replaceAll(' ', '');
+
+    final genericRead = normalized.contains('read group messages') ||
+        normalized.contains('read group message') ||
+        normalized.contains('read the latest group message') ||
+        normalized.contains('read latest group message') ||
+        normalized == 'read messages' ||
+        normalized == 'read latest message' ||
+        normalized == 'read latest message in group' ||
+        normalized == 'read latest message in the group' ||
+        normalized == 'read the latest message in group' ||
+        normalized == 'read the latest message in the group' ||
+        normalized == 'read group chat' ||
+        normalized == 'read the group chat' ||
+        compact.contains('የቡድንመልዕክቶችንአንብብ') ||
+        compact.contains('የቡድንመልእክቶችንአንብብ') ||
+        compact.contains('ቡድንመልዕክትአንብብ') ||
+        compact.contains('ቡድንመልእክትአንብብ') ||
+        (compact.contains('ቡድን') &&
+            compact.contains('የመጨረሻውን') &&
+            compact.contains('አንብብ'));
+
+    final listGroups = normalized == 'list my groups' ||
+        normalized == 'show my groups' ||
+        normalized == 'list groups' ||
+        normalized == 'show groups' ||
+        normalized == 'display my groups' ||
+        compact.contains('ቡድኖቼንዘርዝር') ||
+        compact.contains('ቡድኖቼንአሳይ') ||
+        compact.contains('የእኔንቡድኖችአሳይ') ||
+        compact.contains('ቡድኖችንዘርዝር') ||
+        compact.contains('ግሩፖቼንዘርዝር') ||
+        compact.contains('ግሩፖቼንአሳይ');
+
+    final groupName = _extractGroupNameFromCommand(
+      normalized,
+      allowSimpleName: allowSimpleName,
+    );
+    final genericOpen = normalized == 'open a group' ||
+        normalized == 'open group' ||
+        normalized == 'open group chat' ||
+        normalized == 'open the latest group' ||
+        normalized == 'open latest group' ||
+        compact == 'ቡድንክፈት' ||
+        compact == 'ቡድኖችንክፈት' ||
+        compact == 'ቡድንአንብብ';
+
+    if (groupName == null && !genericRead && !genericOpen && !listGroups)
+      return false;
+
+    if (!_telegramConnected) {
+      _showConnectFirstMessage();
+      return true;
+    }
+
+    // Refresh first so the "latest group" really means the most recently
+    // active group, not an old in-memory chat list.
+    try {
+      await _telegramService.refreshChats();
+      if (!mounted) return true;
+      setState(() => _telegramChats = _telegramService.currentChats);
+    } catch (error) {
+      _setStatus(_am
+          ? 'የቡድን ውይይቶችን ማደስ አልተቻለም። $error'
+          : 'Could not refresh group conversations. $error');
+      return true;
+    }
+
+    final groups = _chatsForPage(_VoiceMatePage.groups);
+    if (groups.isEmpty) {
+      _setStatus(_am ? 'ምንም ቡድን አልተገኘም።' : 'No groups were found.');
+      return true;
+    }
+
+    if (listGroups) {
+      final names = groups.map((chat) => chat.title).toList();
+      final announcement = _am
+          ? '${names.length} ቡድኖች አሉዎት። ${names.join('፣ ')}።'
+          : 'You have ${names.length} groups: ${names.join(', ')}.';
+      if (!allowSimpleName) {
+        await _openCollectionPage(_VoiceMatePage.groups);
+        await Future<void>.delayed(const Duration(milliseconds: 500));
+        await _responseSpeechFuture;
+        if (!mounted) return true;
+      }
+      _setStatus(announcement);
+      return true;
+    }
+
+    final TelegramChat? selected;
+    if (groupName != null) {
+      selected = _findChatBySpokenName(groupName, groups);
+      if (selected == null) {
+        _setStatus(_am
+            ? '$groupName የሚባል ቡድን አልተገኘም።'
+            : 'I could not find a group named $groupName.');
+        return true;
+      }
+    } else {
+      selected = _mostRecentlyActiveChat(groups);
+    }
+
+    if (selected == null) return true;
+    _setStatus(_am
+        ? '${selected.title} ቡድን እከፍታለሁ። የመጨረሻውን መልዕክት አነባለሁ።'
+        : 'Opening ${selected.title} and reading its latest group message.');
+    await _responseSpeechFuture;
+    if (!mounted) return true;
+    _openChat(selected, autoRead: true, readLatestOnly: true);
+    return true;
+  }
+
+  String? _extractGroupNameFromCommand(
+    String value, {
+    bool allowSimpleName = false,
+  }) {
+    final englishPatterns = <RegExp>[
+      RegExp(r"^(?:please\s+)?open\s+(?:the\s+)?group\s+chat\s+(.+?)\s*$"),
+      RegExp(r"^(?:please\s+)?(?:open|read)\s+(?:the\s+)?group\s+(.+?)\s*$"),
+      RegExp(r"^(?:please\s+)?(?:open|read)\s+(.+?)\s+group\s*$"),
+      RegExp(
+          r"^(?:please\s+)?read\s+(?:the\s+)?latest\s+message\s+in\s+(?:the\s+)?group\s+(.+?)\s*$"),
+      RegExp(r"^(?:please\s+)?open\s+(?:the\s+)?(.+?)\s+group\s+chat\s*$"),
+      if (allowSimpleName) ...[
+        RegExp(r"^(?:please\s+)?(?:open|find|show)\s+(?:the\s+)?(.+?)\s*$"),
+        RegExp(
+            r"^(?:please\s+)?(?:open|find|show)\s+(?:my\s+)?group\s+(.+?)\s*$"),
+      ],
+    ];
+    for (final pattern in englishPatterns) {
+      final match = pattern.firstMatch(value);
+      final name = match?.group(1)?.trim();
+      if (name != null &&
+          name.isNotEmpty &&
+          ![
+            'messages',
+            'message',
+            'chat',
+            'group',
+            'groups',
+            'the group',
+            'group messages',
+            'my groups',
+            'groups page',
+            'contacts',
+            'chats'
+          ].contains(name)) {
+        return name;
+      }
+    }
+
+    final amharic = RegExp(
+          r'^የ(.+?)\s*(?:ቡድን|ግሩፕ)\s*(?:ክፈት|አንብብ|አሳይ)$',
+        ).firstMatch(value) ??
+        (allowSimpleName
+            ? RegExp(r'^(.+?)\s*(?:ቡድን|ግሩፕ)?\s*(?:ክፈት|ክፈቺ|አሳይ)$')
+                .firstMatch(value)
+            : null);
+    if (amharic != null) {
+      final name = (amharic.group(1) ?? '')
+          .trim()
+          .replaceFirst(RegExp(r'ን$'), '')
+          .trim();
+      if (name.isNotEmpty &&
+          !['ቡድን', 'ቡድኖች', 'ቡድኖቼን', 'ግሩፕ', 'ግሩፖች', 'ግሩፖቼን'].contains(name)) {
+        return name;
+      }
+    }
+    return null;
+  }
+
+  TelegramChat? _findChatBySpokenName(
+    String spokenName,
+    List<TelegramChat> candidates,
+  ) {
+    final query =
+        spokenName.toLowerCase().trim().replaceAll(RegExp(r'\s+'), ' ');
+    final exact = candidates.where((chat) =>
+        chat.title.toLowerCase().trim().replaceAll(RegExp(r'\s+'), ' ') ==
+        query);
+    if (exact.isNotEmpty) return exact.first;
+    final partial = candidates.where((chat) =>
+        chat.title.toLowerCase().contains(query) ||
+        query.contains(chat.title.toLowerCase().trim()));
+    if (partial.length == 1) return partial.first;
+    return null;
+  }
+
+  TelegramChat? _mostRecentlyActiveChat(List<TelegramChat> chats) {
+    if (chats.isEmpty) return null;
+    final sorted = List<TelegramChat>.from(chats);
+    if (sorted.every((chat) => _chatActivityTimestamp(chat) <= 0)) {
+      // TDLib getChats returns chats in last-activity order.
+      return sorted.first;
+    }
+    sorted.sort((a, b) =>
+        _chatActivityTimestamp(b).compareTo(_chatActivityTimestamp(a)));
+    return sorted.first;
+  }
+
+  int _chatActivityTimestamp(TelegramChat chat) {
+    // rawData is already Map<String, dynamic>, so no outer Map type check
+    // is needed here.
+    final raw = chat.rawData;
+    final lastMessage = raw['last_message'] ?? raw['lastMessage'];
+    if (lastMessage is Map) {
+      final date = lastMessage['date'];
+      if (date is num) return date.toInt();
+      final message = lastMessage['message'];
+      if (message is Map && message['date'] is num) {
+        return (message['date'] as num).toInt();
+      }
+    }
+    final directDate = raw['last_message_date'] ?? raw['lastMessageDate'];
+    if (directDate is num) return directDate.toInt();
+    return 0;
   }
 
   List<TelegramChat> _chatsForPage(_VoiceMatePage page) {
@@ -1313,7 +1846,11 @@ class _HomeScreenState extends State<HomeScreen> {
       final pending = _pendingNavigationPage!;
       if (_isYes(value)) {
         _pendingNavigationPage = null;
-        await _openCollectionPage(pending);
+        if (pending == _VoiceMatePage.unread) {
+          await _readAllUnreadMessages();
+        } else {
+          await _openCollectionPage(pending);
+        }
         return true;
       }
       if (_isNo(value)) {
@@ -1438,6 +1975,7 @@ class _HomeScreenState extends State<HomeScreen> {
     TelegramChat chat, {
     bool autoRead = false,
     bool readLatestOnly = false,
+    bool startComposingMessage = false,
   }) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
@@ -1447,6 +1985,7 @@ class _HomeScreenState extends State<HomeScreen> {
           language: widget.language,
           autoReadOnOpen: autoRead,
           readLatestOnly: readLatestOnly,
+          startComposingMessage: startComposingMessage,
         ),
       ),
     );
@@ -1564,7 +2103,10 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _handleOpenNamedChat(String? contactName) async {
+  Future<void> _handleOpenNamedChat(
+    String? contactName, {
+    bool startComposingMessage = false,
+  }) async {
     if (!_telegramConnected) {
       _setStatus(
         _am ? 'እባክዎ መጀመሪያ ቴሌግራምን ያገናኙ።' : 'Please connect Telegram first.',
@@ -1655,9 +2197,13 @@ class _HomeScreenState extends State<HomeScreen> {
     if (!mounted || selectedChat == null) return;
 
     _setStatus(
-      _responseLanguage == 'am'
-          ? '${selectedChat.title} ውይይት ተከፍቷል። የመጨረሻው መልዕክት ይነበባል።'
-          : 'Opened ${selectedChat.title}. Reading its latest message.',
+      startComposingMessage
+          ? (_responseLanguage == 'am'
+              ? '${selectedChat.title} ጋር ውይይት እየከፈትኩ ነው። መልዕክትዎን ለመናገር ይዘጋጁ።'
+              : 'Opening your chat with ${selectedChat.title}. Get ready to dictate your message.')
+          : (_responseLanguage == 'am'
+              ? '${selectedChat.title} ውይይት ተከፍቷል። የመጨረሻው መልዕክት ይነበባል።'
+              : 'Opened ${selectedChat.title}. Reading its latest message.'),
     );
 
     await _responseSpeechFuture;
@@ -1666,8 +2212,9 @@ class _HomeScreenState extends State<HomeScreen> {
 
     _openChat(
       selectedChat,
-      autoRead: true,
-      readLatestOnly: true,
+      autoRead: !startComposingMessage,
+      readLatestOnly: !startComposingMessage,
+      startComposingMessage: startComposingMessage,
     );
   }
 
@@ -1692,12 +2239,20 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _toggleListening() async {
     if (_isInitializing) return;
 
+    if (_listeningForNavigation &&
+        !_isListening &&
+        _recognizedText.trim().isNotEmpty) {
+      await _processRecognizedText(_recognizedText.trim());
+      return;
+    }
+
     if (_isListening) {
       if (_usingAmharicBackend) {
         await _stopAmharicRecording();
       } else {
-        final capturedText = _recognizedText.trim();
         await _speech.stop();
+        await Future<void>.delayed(const Duration(milliseconds: 150));
+        final capturedText = _recognizedText.trim();
 
         if (mounted) {
           setState(() {
@@ -1822,9 +2377,13 @@ class _HomeScreenState extends State<HomeScreen> {
               // Some Android recognition services report completion through
               // onStatus without a finalResult callback.
               final captured = _recognizedText.trim();
-              if (_listeningForNavigation &&
-                  captured.isNotEmpty &&
-                  !_isProcessingResult) {
+              if (_listeningForNavigation && captured.isNotEmpty) {
+                setState(() {
+                  _statusMessage = _am
+                      ? 'ንግግርዎ ተይዟል። ለማጠናቀቅ የድምፅ ቁልፉን ይንኩ።'
+                      : 'Speech captured. Tap Voice Navigation to finish and submit.';
+                });
+              } else if (captured.isNotEmpty && !_isProcessingResult) {
                 unawaited(_processRecognizedText(captured));
               }
             }
@@ -1877,14 +2436,16 @@ class _HomeScreenState extends State<HomeScreen> {
             _recognizedText = result.recognizedWords;
           });
 
-          if (result.finalResult) {
-            unawaited(
-              _processRecognizedText(result.recognizedWords),
-            );
+          if (result.finalResult && !_listeningForNavigation) {
+            unawaited(_processRecognizedText(result.recognizedWords));
           }
         },
-        listenFor: const Duration(seconds: 15),
-        pauseFor: const Duration(seconds: 4),
+        listenFor: _listeningForNavigation
+            ? const Duration(seconds: 60)
+            : const Duration(seconds: 15),
+        pauseFor: _listeningForNavigation
+            ? const Duration(seconds: 20)
+            : const Duration(seconds: 4),
         listenOptions: SpeechListenOptions(
           localeId: locale.localeId,
           partialResults: true,
@@ -1943,6 +2504,58 @@ class _HomeScreenState extends State<HomeScreen> {
     _isProcessingResult = true;
 
     try {
+      final normalizedCommand = text
+          .toLowerCase()
+          .trim()
+          .replaceAll(RegExp(r'[.!?,።፣፡፦]+$'), '')
+          .replaceAll(RegExp(r'\s+'), ' ');
+      final compactCommand =
+          normalizedCommand.replaceAll(RegExp(r'[\s፣።፡፦,!.?;:]+'), '');
+
+      // The first utterance starts the send workflow. The next utterance is
+      // interpreted as the recipient's name, not as a general app command.
+      if (_awaitingMessageRecipient) {
+        _awaitingMessageRecipient = false;
+        var recipient = text.trim();
+        recipient = recipient.replaceFirst(
+          RegExp(r'^(please\s+)?(send\s+(it\s+)?to|message|to)\s+',
+              caseSensitive: false),
+          '',
+        );
+        recipient = recipient.replaceFirst(RegExp(r'^ለ\s*'), '').trim();
+        if (recipient.isEmpty) {
+          _setStatus(_am
+              ? 'የሰውየውን ስም እንደገና ይናገሩ።'
+              : 'Please say the contact name again.');
+          return;
+        }
+        await _handleOpenNamedChat(
+          recipient,
+          startComposingMessage: true,
+        );
+        return;
+      }
+
+      final startSendWorkflow = normalizedCommand == 'send message' ||
+          normalizedCommand == 'send a message' ||
+          normalizedCommand == 'compose message' ||
+          normalizedCommand == 'write a message' ||
+          compactCommand == 'መልዕክትላክ' ||
+          compactCommand == 'መልእክትላክ' ||
+          compactCommand == 'መልዕክትጻፍ' ||
+          compactCommand == 'መልእክትፃፍ';
+      if (startSendWorkflow) {
+        if (!_telegramConnected) {
+          _showConnectFirstMessage();
+          return;
+        }
+        _awaitingMessageRecipient = true;
+        _setStatus(_am
+            ? 'ለማን መልዕክት መላክ ይፈልጋሉ? የእውቂያውን ስም ይናገሩ።'
+            : 'Who would you like to message? Please say the contact name.');
+        return;
+      }
+
       // Handle language changes before page-navigation commands so this works
       // from Home, Settings, and other voice-navigation screens.
       final languageChanged = await _handleLanguageChangeCommand(text);
@@ -1957,10 +2570,26 @@ class _HomeScreenState extends State<HomeScreen> {
         return;
       }
 
+      // Handle explicit group-message requests before generic named-chat
+      // parsing, so phrases such as "read group message" are never treated
+      // as a contact literally named "group".
+      if (await _handleGroupsPageCommand(
+        text,
+        allowSimpleName: _listeningForNavigation &&
+            _voicePageContext == _VoiceMatePage.groups,
+      )) {
+        _listeningForNavigation = false;
+        _voicePageContext = null;
+        _pendingNavigationPage = null;
+        return;
+      }
+
       // Resolve a named person before checking for generic words such as
       // "chat" or "ቻት", otherwise a direct request opens the chat list.
       final namedChatQuery = _extractNamedChatQuery(text);
-      if (namedChatQuery != null) {
+      final isUnreadPageNavigation =
+          _listeningForNavigation && _voicePageContext == _VoiceMatePage.unread;
+      if (namedChatQuery != null && !isUnreadPageNavigation) {
         _listeningForNavigation = false;
         _voicePageContext = null;
         _pendingNavigationPage = null;
@@ -2184,11 +2813,14 @@ class _HomeScreenState extends State<HomeScreen> {
         break;
 
       case VoiceIntent.sendMessage:
-        _setStatus(
-          _responseLanguage == 'am'
-              ? 'የመልዕክት መላክ በቀጣይ ደረጃ ይጨመራል።'
-              : 'Message sending will be connected in the next step.',
-        );
+        if (!_telegramConnected) {
+          _showConnectFirstMessage();
+          break;
+        }
+        _awaitingMessageRecipient = true;
+        _setStatus(_responseLanguage == 'am'
+            ? 'ለማን መልዕክት መላክ ይፈልጋሉ? የእውቂያውን ስም ይናገሩ።'
+            : 'Who would you like to message? Please say the contact name.');
         break;
 
       case VoiceIntent.readChat:
@@ -2235,7 +2867,7 @@ class _HomeScreenState extends State<HomeScreen> {
 // REUSABLE CHAT COLLECTION PAGE (Chats, Unread Messages, Groups, Contacts)
 // -----------------------------------------------------------------------------
 
-class _VoiceMateChatListPage extends StatelessWidget {
+class _VoiceMateChatListPage extends StatefulWidget {
   const _VoiceMateChatListPage({
     required this.title,
     required this.chats,
@@ -2243,6 +2875,7 @@ class _VoiceMateChatListPage extends StatelessWidget {
     required this.emptyMessage,
     required this.onChatSelected,
     required this.onMicPressed,
+    required this.onPageOpened,
     required this.onRefresh,
   });
 
@@ -2252,12 +2885,37 @@ class _VoiceMateChatListPage extends StatelessWidget {
   final String emptyMessage;
   final ValueChanged<TelegramChat> onChatSelected;
   final VoidCallback onMicPressed;
+  final VoidCallback onPageOpened;
   final Future<void> Function() onRefresh;
 
   bool get _am => language == AppLanguage.amharic;
 
   @override
+  State<_VoiceMateChatListPage> createState() => _VoiceMateChatListPageState();
+}
+
+class _VoiceMateChatListPageState extends State<_VoiceMateChatListPage> {
+  bool _announced = false;
+
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (_announced) return;
+    _announced = true;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) widget.onPageOpened();
+    });
+  }
+
+  @override
   Widget build(BuildContext context) {
+    final title = widget.title;
+    final chats = widget.chats;
+    final emptyMessage = widget.emptyMessage;
+    final onChatSelected = widget.onChatSelected;
+    final onMicPressed = widget.onMicPressed;
+    final onRefresh = widget.onRefresh;
+    final am = widget._am;
     const background = Color(0xFF080F20);
     const card = Color(0xFF17243D);
     return Scaffold(
@@ -2268,7 +2926,7 @@ class _VoiceMateChatListPage extends StatelessWidget {
         title: Text(title),
         actions: [
           IconButton(
-            tooltip: _am ? 'ወደ መነሻ ገጽ' : 'Home',
+            tooltip: am ? 'ወደ መነሻ ገጽ' : 'Home',
             icon: const Icon(Icons.home_rounded),
             onPressed: () {
               Navigator.of(context).popUntil((route) => route.isFirst);
@@ -2277,82 +2935,98 @@ class _VoiceMateChatListPage extends StatelessWidget {
         ],
       ),
       floatingActionButton: Semantics(
+        container: true,
         button: true,
-        label: _am ? 'የዚህን ገጽ በድምፅ ይቆጣጠሩ' : 'Use voice commands on this page',
-        hint: _am
-            ? 'ይንኩና በዚህ ገጽ ላይ ምን ማድረግ እንደሚፈልጉ ይናገሩ።'
-            : 'Tap and say what you want to do on this page. You can also ask to go to another page.',
+        focusable: true,
+        onTap: onMicPressed,
+        excludeSemantics: true,
+        label: am ? 'ትልቁ የድምፅ መቆጣጠሪያ ቁልፍ' : 'Large Voice Navigation button',
+        hint: am
+            ? 'አንድ ጊዜ ይንኩ፣ መመሪያውን ያዳምጡና ይናገሩ። ሲጨርሱ እንደገና ይንኩ።'
+            : 'Tap once, wait for the spoken prompt, speak your command, then tap this same button again to finish and submit.',
         child: SizedBox(
-          height: 72,
+          width: 244,
+          height: 96,
           child: FloatingActionButton.extended(
+            autofocus: true,
+            tooltip: am
+                ? 'የድምፅ መቆጣጠሪያ፤ ይንኩ፣ ይናገሩ፣ እንደገና ይንኩ'
+                : 'Voice navigation: tap, speak, tap again to finish',
             heroTag: 'voicemate_page_voice_navigation',
             onPressed: onMicPressed,
             backgroundColor: const Color(0xFF586BFF),
             foregroundColor: Colors.white,
-            icon: const Icon(Icons.mic_rounded, size: 32),
+            icon: const Icon(Icons.mic_rounded, size: 44),
             label: Text(
-              _am ? 'በድምፅ ይቆጣጠሩ' : 'Voice navigation',
+              am ? 'በድምፅ ይቆጣጠሩ' : 'VOICE NAVIGATION',
+              textAlign: TextAlign.center,
               style: const TextStyle(
-                fontSize: 16,
-                fontWeight: FontWeight.w700,
+                fontSize: 18,
+                fontWeight: FontWeight.w800,
               ),
             ),
           ),
         ),
       ),
-      body: RefreshIndicator(
-        onRefresh: onRefresh,
-        child: chats.isEmpty
-            ? ListView(
-                children: [
-                  const SizedBox(height: 180),
-                  Icon(Icons.inbox_rounded,
-                      size: 58, color: Colors.white.withValues(alpha: 0.35)),
-                  const SizedBox(height: 18),
-                  Center(
-                      child: Text(emptyMessage,
-                          style: const TextStyle(color: Colors.white70))),
-                ],
-              )
-            : ListView.separated(
-                padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
-                itemCount: chats.length,
-                separatorBuilder: (_, __) => const SizedBox(height: 9),
-                itemBuilder: (context, index) {
-                  final chat = chats[index];
-                  return Material(
-                    color: card,
-                    borderRadius: BorderRadius.circular(15),
-                    child: ListTile(
-                      contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 15, vertical: 6),
-                      leading: CircleAvatar(
-                        backgroundColor:
-                            const Color(0xFF5368FF).withValues(alpha: 0.18),
-                        child: const Icon(Icons.chat_rounded,
-                            color: Color(0xFF91A1FF)),
+      body: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTap: onMicPressed,
+        child: RefreshIndicator(
+          onRefresh: onRefresh,
+          child: chats.isEmpty
+              ? ListView(
+                  children: [
+                    const SizedBox(height: 180),
+                    Icon(Icons.inbox_rounded,
+                        size: 58, color: Colors.white.withValues(alpha: 0.35)),
+                    const SizedBox(height: 18),
+                    Center(
+                        child: Text(emptyMessage,
+                            style: const TextStyle(color: Colors.white70))),
+                  ],
+                )
+              : ListView.separated(
+                  padding: const EdgeInsets.fromLTRB(16, 12, 16, 100),
+                  itemCount: chats.length,
+                  separatorBuilder: (_, __) => const SizedBox(height: 9),
+                  itemBuilder: (context, index) {
+                    final chat = chats[index];
+                    return Material(
+                      color: card,
+                      borderRadius: BorderRadius.circular(15),
+                      child: ListTile(
+                        contentPadding: const EdgeInsets.symmetric(
+                            horizontal: 15, vertical: 6),
+                        leading: CircleAvatar(
+                          backgroundColor:
+                              const Color(0xFF5368FF).withValues(alpha: 0.18),
+                          child: const Icon(Icons.chat_rounded,
+                              color: Color(0xFF91A1FF)),
+                        ),
+                        title: Text(chat.title,
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: const TextStyle(
+                                color: Colors.white,
+                                fontWeight: FontWeight.w600)),
+                        subtitle: chat.unreadCount > 0
+                            ? Text(
+                                am
+                                    ? '${chat.unreadCount} ያልተነበቡ'
+                                    : '${chat.unreadCount} unread',
+                                style:
+                                    const TextStyle(color: Color(0xFF9EACC5)))
+                            : Text(am ? 'ውይይት' : 'Conversation',
+                                style:
+                                    const TextStyle(color: Color(0xFF9EACC5))),
+                        trailing: const Icon(Icons.chevron_right_rounded,
+                            color: Color(0xFF9EACC5)),
+                        onTap: () => onChatSelected(chat),
                       ),
-                      title: Text(chat.title,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                          style: const TextStyle(
-                              color: Colors.white,
-                              fontWeight: FontWeight.w600)),
-                      subtitle: chat.unreadCount > 0
-                          ? Text(
-                              _am
-                                  ? '${chat.unreadCount} ያልተነበቡ'
-                                  : '${chat.unreadCount} unread',
-                              style: const TextStyle(color: Color(0xFF9EACC5)))
-                          : Text(_am ? 'ውይይት' : 'Conversation',
-                              style: const TextStyle(color: Color(0xFF9EACC5))),
-                      trailing: const Icon(Icons.chevron_right_rounded,
-                          color: Color(0xFF9EACC5)),
-                      onTap: () => onChatSelected(chat),
-                    ),
-                  );
-                },
-              ),
+                    );
+                  },
+                ),
+        ),
       ),
     );
   }
@@ -2396,102 +3070,131 @@ class _VoiceMateSettingsPage extends StatelessWidget {
               ),
             ],
           ),
-          floatingActionButton: FloatingActionButton.extended(
-            onPressed: onMicPressed,
-            backgroundColor: const Color(0xFF586BFF),
-            foregroundColor: Colors.white,
-            icon: const Icon(Icons.mic_rounded),
-            label: Text(isAmharic ? 'በድምፅ ይቆጣጠሩ' : 'Voice navigation'),
+          floatingActionButton: Semantics(
+            container: true,
+            button: true,
+            focusable: true,
+            onTap: onMicPressed,
+            excludeSemantics: true,
+            label: isAmharic
+                ? 'ትልቁ የድምፅ መቆጣጠሪያ ቁልፍ'
+                : 'Large Voice Navigation button',
+            hint: isAmharic
+                ? 'አንድ ጊዜ ይንኩ፣ ይናገሩ፣ ሲጨርሱ እንደገና ይንኩ።'
+                : 'Tap once, wait for the prompt, speak, then tap again to finish.',
+            child: SizedBox(
+              width: 244,
+              height: 96,
+              child: FloatingActionButton.extended(
+                autofocus: true,
+                tooltip: isAmharic
+                    ? 'የድምፅ መቆጣጠሪያ፤ ይንኩ፣ ይናገሩ፣ እንደገና ይንኩ'
+                    : 'Voice navigation: tap, speak, tap again to finish',
+                onPressed: onMicPressed,
+                backgroundColor: const Color(0xFF586BFF),
+                foregroundColor: Colors.white,
+                icon: const Icon(Icons.mic_rounded, size: 44),
+                label: Text(
+                  isAmharic ? 'በድምፅ ይቆጣጠሩ' : 'VOICE NAVIGATION',
+                  style: const TextStyle(
+                      fontSize: 18, fontWeight: FontWeight.w800),
+                ),
+              ),
+            ),
           ),
-          body: ListView(
-            padding: const EdgeInsets.all(18),
-            children: [
-              Card(
-                color: const Color(0xFF17243D),
-                child: Column(
-                  children: [
-                    ListTile(
-                      leading: const Icon(
-                        Icons.language_rounded,
-                        color: Color(0xFF91A1FF),
+          body: GestureDetector(
+            behavior: HitTestBehavior.opaque,
+            onTap: onMicPressed,
+            child: ListView(
+              padding: const EdgeInsets.all(18),
+              children: [
+                Card(
+                  color: const Color(0xFF17243D),
+                  child: Column(
+                    children: [
+                      ListTile(
+                        leading: const Icon(
+                          Icons.language_rounded,
+                          color: Color(0xFF91A1FF),
+                        ),
+                        title: Text(
+                          isAmharic ? 'የመተግበሪያ ቋንቋ' : 'App language',
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                        subtitle: Text(
+                          isAmharic ? 'አሁን አማርኛ' : 'Currently English',
+                          style: const TextStyle(color: Color(0xFF9EACC5)),
+                        ),
                       ),
-                      title: Text(
-                        isAmharic ? 'የመተግበሪያ ቋንቋ' : 'App language',
-                        style: const TextStyle(color: Colors.white),
-                      ),
-                      subtitle: Text(
-                        isAmharic ? 'አሁን አማርኛ' : 'Currently English',
-                        style: const TextStyle(color: Color(0xFF9EACC5)),
-                      ),
-                    ),
-                    RadioGroup<AppLanguage>(
-                      groupValue: language,
-                      onChanged: (value) {
-                        if (value != null) onLanguageChanged(value);
-                      },
-                      child: const Column(
-                        children: [
-                          RadioListTile<AppLanguage>(
-                            value: AppLanguage.amharic,
-                            activeColor: Color(0xFF91A1FF),
-                            title: Text(
-                              'አማርኛ',
-                              style: TextStyle(color: Colors.white),
+                      RadioGroup<AppLanguage>(
+                        groupValue: language,
+                        onChanged: (value) {
+                          if (value != null) onLanguageChanged(value);
+                        },
+                        child: const Column(
+                          children: [
+                            RadioListTile<AppLanguage>(
+                              value: AppLanguage.amharic,
+                              activeColor: Color(0xFF91A1FF),
+                              title: Text(
+                                'አማርኛ',
+                                style: TextStyle(color: Colors.white),
+                              ),
                             ),
-                          ),
-                          RadioListTile<AppLanguage>(
-                            value: AppLanguage.english,
-                            activeColor: Color(0xFF91A1FF),
-                            title: Text(
-                              'English',
-                              style: TextStyle(color: Colors.white),
+                            RadioListTile<AppLanguage>(
+                              value: AppLanguage.english,
+                              activeColor: Color(0xFF91A1FF),
+                              title: Text(
+                                'English',
+                                style: TextStyle(color: Colors.white),
+                              ),
                             ),
-                          ),
-                        ],
+                          ],
+                        ),
                       ),
+                    ],
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Card(
+                  color: const Color(0xFF17243D),
+                  child: ListTile(
+                    leading: const Icon(
+                      Icons.record_voice_over_rounded,
+                      color: Color(0xFF91A1FF),
                     ),
-                  ],
-                ),
-              ),
-              const SizedBox(height: 12),
-              Card(
-                color: const Color(0xFF17243D),
-                child: ListTile(
-                  leading: const Icon(
-                    Icons.record_voice_over_rounded,
-                    color: Color(0xFF91A1FF),
-                  ),
-                  title: Text(
-                    isAmharic ? 'የድምፅ መቆጣጠሪያ' : 'Voice controls',
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  subtitle: Text(
-                    isAmharic
-                        ? 'በማይክሮፎኑ የገጽ ስሞችን ይናገሩ።'
-                        : 'Use the microphone to say a page name, such as “open groups”.',
-                    style: const TextStyle(color: Color(0xFF9EACC5)),
+                    title: Text(
+                      isAmharic ? 'የድምፅ መቆጣጠሪያ' : 'Voice controls',
+                      style: const TextStyle(color: Colors.white),
+                    ),
+                    subtitle: Text(
+                      isAmharic
+                          ? 'በማይክሮፎኑ የገጽ ስሞችን ይናገሩ።'
+                          : 'Use the microphone to say a page name, such as “open groups”.',
+                      style: const TextStyle(color: Color(0xFF9EACC5)),
+                    ),
                   ),
                 ),
-              ),
-              const SizedBox(height: 12),
-              Card(
-                color: const Color(0xFF17243D),
-                child: ListTile(
-                  leading: const Icon(
-                    Icons.info_outline_rounded,
-                    color: Color(0xFF91A1FF),
-                  ),
-                  title: Text(
-                    isAmharic ? 'ስለ VoiceMate' : 'About VoiceMate',
-                    style: const TextStyle(color: Colors.white),
-                  ),
-                  subtitle: const Text(
-                    'Bilingual Amharic-English voice-first Telegram assistant.',
-                    style: TextStyle(color: Color(0xFF9EACC5)),
+                const SizedBox(height: 12),
+                Card(
+                  color: const Color(0xFF17243D),
+                  child: ListTile(
+                    leading: const Icon(
+                      Icons.info_outline_rounded,
+                      color: Color(0xFF91A1FF),
+                    ),
+                    title: Text(
+                      isAmharic ? 'ስለ VoiceMate' : 'About VoiceMate',
+                      style: const TextStyle(color: Colors.white),
+                    ),
+                    subtitle: const Text(
+                      'Bilingual Amharic-English voice-first Telegram assistant.',
+                      style: TextStyle(color: Color(0xFF9EACC5)),
+                    ),
                   ),
                 ),
-              ),
-            ],
+              ],
+            ),
           ),
         );
       },
