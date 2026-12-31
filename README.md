@@ -4,23 +4,25 @@ A bilingual (**Amharic and English**) voice-first Telegram accessibility applica
 
 ## Current Status
 
-VoiceMate is in an **active prototype stage**. The core mobile interface, real Telegram authentication and chat reading via TDLib, bilingual speech-to-text, bilingual command parsing with confirmation safety checks, and both English and Amharic text-to-speech endpoints are implemented.
+VoiceMate is an **active Android prototype** with real Telegram messaging, bilingual speech recognition and text-to-speech, voice-guided navigation, and image OCR reading.
 
 ### Completed Tasks
-- **Bilingual UI & Saved Language Preference:** Amharic-first Flutter interface with runtime switching between Amharic and English, persisted securely across restarts using `flutter_secure_storage`.
+- **Bilingual UI & Saved Language Preference:** Amharic-first Flutter interface with runtime and voice-driven switching between Amharic and English, persisted securely across restarts using `flutter_secure_storage`.
+- **Voice Navigation & App Collections:** Voice and touch navigation across `Chats`, `Unread Messages`, `Groups`, `Channels`, `Contacts`, and `Settings` via `HomeScreen` and `ChatsScreen`, including spoken guidance and `goHome` support.
 - **English Speech-to-Text (On-Device):** Integrated using `speech_to_text` with locale detection and live status feedback.
 - **Amharic Speech-to-Text (Backend):** Captures 16 kHz mono WAV audio on-device (`record`) and sends it to the FastAPI `POST /transcribe` endpoint running the local `Hohe` ONNX CTC model (`onnxruntime`).
-- **Amharic & English Text-to-Speech:** Mixed-language message reading separates Ethiopic (Amharic) and Latin (English) segments—English is spoken on-device via `flutter_tts`, and Amharic is synthesized through the backend `POST /synthesize` endpoint using Edge TTS (`audio/mpeg`) and played via `audioplayers`.
-- **Bilingual Command Parser & Safety Layer:** Rule-based Amharic and English command parser supporting `help`, `listChats`, `readMessages`, `readLastMessage`, `readUnreadMessages`, `readChat`, `sendMessage` (with recipient/message extraction), `cancel`, `stop`, and `repeat`, protected by a confirmation gate before sending.
-- **Real Telegram Integration (TDLib):** Native TDLib client (`handy_tdlib_next`) with an encrypted local database key stored in `flutter_secure_storage`, full login flow (phone number, verification code, and 2FA password), real-time chat list updates, unread message retrieval, sender name resolution, and message history loading.
-- **Dedicated Chats & Chat Reader Screens:** Searchable `ChatsScreen` with a voice chat-selection button and `TelegramChatScreen` supporting auto-read, latest-only reading, and stop controls.
+- **Amharic & English Text-to-Speech:** Mixed-language message reading separates Ethiopic (Amharic) and Latin (English) segments—English is spoken on-device via `flutter_tts`, and Amharic is synthesized through the backend `POST /synthesize` endpoint using Edge TTS (`am-ET-MekdesNeural`, `audio/mpeg`) and played via `audioplayers`.
+- **Bilingual Command Parser & Safety Layer:** Rule-based Amharic and English command parser supporting `help`, `listChats`, `readMessages`, `readLastMessage`, `readUnreadMessages`, `readChat`, `sendMessage` (with confirmation gate), `changeLanguage`, `goHome`, `cancel`, `stop`, and `repeat`.
+- **Real Telegram Integration (TDLib):** Native TDLib client (`handy_tdlib_next`) with an encrypted local database key stored in `flutter_secure_storage`, full login/logout flow (phone number, verification code, and 2FA password), real-time chat list updates, unread message retrieval, sender name resolution, read-state syncing (`markMessagesAsRead`), and media downloads (photos, animations, stickers, voice notes).
+- **Text & Voice Messaging Workflows:** Sending text messages (including replies) and recording, previewing, discarding, or sending Telegram voice notes via TDLib, plus voice-guided recipient selection with duplicate-contact disambiguation.
+- **Unread Notification Announcements & Review:** Automatic announcement of new unread messages and sequential unread-notification reading with voice reply prompts in `TelegramChatScreen`.
+- **Photo OCR Reading:** Downloads Telegram photo messages and extracts embedded Amharic/English text using `tesseract_ocr` (`assets/tessdata/amh.traineddata` and `eng.traineddata`) with a `google_mlkit_text_recognition` Latin-script fallback, then reads the extracted text aloud.
 - **Android Configuration & Tests:** Android permissions (`RECORD_AUDIO`, `INTERNET`, Speech/TTS service queries), unit tests for the command parser and confirmation processor, a basic widget smoke test, and a backend preprocessing check script.
 
 ### Remaining Tasks
-- Connect confirmed `sendMessage` and `replyMessage` commands to TDLib for real message sending.
-- Implement `searchContact` and `searchMessage` command workflows.
+- Wire standalone parser intents (`searchContact`, `searchMessage`, `replyMessage`, `repeat`, and direct single-utterance `sendMessage` dispatch) into `_executeVoiceCommand`.
 - Complete end-to-end usability testing with TalkBack enabled on physical Android devices.
-- Unify `AMHARIC_API_URL` configuration across speech recognition and speech synthesis, and clean up unused legacy starter files (`local_speech_api.dart`, `mock_telegram_client.dart`).
+- Unify `AMHARIC_API_URL` configuration across speech recognition and speech synthesis, and clean up unused starter files (`local_speech_api.dart`, `mock_telegram_client.dart`).
 - Package/host the Python backend reliably and produce a tested Android release APK.
 
 ## Prerequisites
@@ -34,6 +36,11 @@ VoiceMate is in an **active prototype stage**. The core mobile interface, real T
 ## Project Structure
 
 ```text
+assets/
+  tessdata_config.json
+  tessdata/
+    amh.traineddata   # Amharic Tesseract OCR trained data
+    eng.traineddata   # English Tesseract OCR trained data
 lib/
   app.dart
   main.dart
