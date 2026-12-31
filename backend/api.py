@@ -1,6 +1,7 @@
 
 import io
 import json
+import re
 from pathlib import Path
 from math import gcd
 
@@ -28,6 +29,9 @@ SAMPLE_RATE = 16000
 
 # Microsoft Edge TTS Amharic voice
 AMHARIC_VOICE = "am-ET-MekdesNeural"
+
+# Speak Amharic 10% faster
+AMHARIC_TTS_RATE = "+10%"
 
 app = FastAPI(title="VoiceMate Speech API")
 
@@ -80,7 +84,9 @@ def home():
         "features": [
             "Amharic speech recognition",
             "Amharic text-to-speech"
-        ]
+        ],
+        "amharic_voice": AMHARIC_VOICE,
+        "amharic_speech_rate": AMHARIC_TTS_RATE
     }
 
 
@@ -186,7 +192,11 @@ async def transcribe(audio: UploadFile = File(...)):
 @app.post("/synthesize")
 async def synthesize(request: SynthesizeRequest):
     try:
-        text = request.text.strip()
+        # Remove unnecessary repeated spaces and line breaks
+        text = " ".join(request.text.split())
+
+        print("VOICEMATE TTS RECEIVED TEXT:", repr(text))
+        print("VOICEMATE TTS VOICE:", AMHARIC_VOICE)
 
         if not text:
             raise HTTPException(
@@ -194,11 +204,15 @@ async def synthesize(request: SynthesizeRequest):
                 detail="Text cannot be empty"
             )
 
-        print("Generating Amharic speech with Edge TTS...")
+        print(
+            f"Generating Amharic speech "
+            f"at {AMHARIC_TTS_RATE} speed..."
+        )
 
         communicate = edge_tts.Communicate(
             text=text,
-            voice=AMHARIC_VOICE
+            voice=AMHARIC_VOICE,
+            rate=AMHARIC_TTS_RATE
         )
 
         audio_buffer = io.BytesIO()
@@ -215,7 +229,10 @@ async def synthesize(request: SynthesizeRequest):
                 detail="Edge TTS returned empty audio"
             )
 
-        print("Amharic speech generated successfully!")
+        print(
+            f"Amharic speech generated successfully "
+            f"at {AMHARIC_TTS_RATE} speed!"
+        )
 
         return Response(
             content=audio_bytes,
