@@ -93,6 +93,17 @@ class TelegramChat {
   }
 }
 
+/// Basic information about a saved Telegram contact.
+class TelegramContact {
+  const TelegramContact({
+    required this.id,
+    required this.name,
+  });
+
+  final int id;
+  final String name;
+}
+
 /// A message displayed inside a Telegram conversation.
 class TelegramMessage {
   const TelegramMessage({
@@ -208,6 +219,10 @@ class TdlibService {
       {};
 
   final Map<String, int> _pendingUserRequests = {};
+
+  final Map<String, Completer<List<int>>> _pendingContactListRequests = {};
+
+  final Map<String, Completer<void>> _pendingAddContactRequests = {};
 
   final Map<String, Completer<TelegramMessage>> _pendingSendRequests = {};
 
@@ -346,6 +361,26 @@ class TdlibService {
               StateError(message.toString()),
             );
           }
+
+          // Handle failed getContacts requests.
+          final contactListCompleter =
+              _pendingContactListRequests.remove(extra);
+
+          if (contactListCompleter != null &&
+              !contactListCompleter.isCompleted) {
+            contactListCompleter.completeError(
+              StateError(message.toString()),
+            );
+          }
+
+          // Handle failed addContact requests.
+          final addContactCompleter = _pendingAddContactRequests.remove(extra);
+
+          if (addContactCompleter != null && !addContactCompleter.isCompleted) {
+            addContactCompleter.completeError(
+              StateError(message.toString()),
+            );
+          }
         }
 
         debugPrint('VOICEMATE TDLib error: $message');
@@ -381,6 +416,30 @@ class TdlibService {
 
       if (type == 'user') {
         _handleUserResponse(json);
+      }
+
+      if (type == 'users' && json['@extra'] is String) {
+        final extra = json['@extra'] as String;
+        final completer = _pendingContactListRequests.remove(extra);
+
+        if (completer != null && !completer.isCompleted) {
+          final rawIds = json['user_ids'];
+
+          final ids = rawIds is List
+              ? rawIds.whereType<num>().map((id) => id.toInt()).toList()
+              : <int>[];
+
+          completer.complete(ids);
+        }
+      }
+
+      if (type == 'ok' && json['@extra'] is String) {
+        final extra = json['@extra'] as String;
+        final completer = _pendingAddContactRequests.remove(extra);
+
+        if (completer != null && !completer.isCompleted) {
+          completer.complete();
+        }
       }
 
       if (type == 'updateUser') {
@@ -1493,6 +1552,138 @@ class TdlibService {
         ),
       );
     }
+  }
+
+  /// Returns the saved Telegram contacts for the current account.
+  Future<List<TelegramContact>> getContacts() async {
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
+      throw StateError('Connect Telegram before loading contacts.');
+    }
+
+    final extra = 'voicemate_contacts_${DateTime.now().microsecondsSinceEpoch}';
+
+    final completer = Completer<List<int>>();
+    _pendingContactListRequests[extra] = completer;
+
+    TdPlugin.instance.tdSend(
+      _clientId!,
+      jsonEncode({
+        '@type': 'getContacts',
+        '@extra': extra,
+      }),
+    );
+
+    final userIds = await completer.future.timeout(
+      const Duration(seconds: 20),
+    );
+
+    // Retrieve names for contacts that are not already cached.
+    final waits = <Future<void>>[];
+
+    for (final userId in userIds) {
+      if (_userNames.containsKey(userId)) continue;
+
+      final existingWaiter = _userNameWaiters[userId];
+      if (existingWaiter != null) {
+        waits.add(existingWaiter.future);
+        continue;
+      }
+
+      final userExtra =
+          'voicemate_contact_user_${userId}_${DateTime.now().microsecondsSinceEpoch}';
+
+      final userCompleter = Completer<void>();
+
+      _pendingUserRequests[userExtra] = userId;
+      _userNameWaiters[userId] = userCompleter;
+
+      TdPlugin.instance.tdSend(
+        _clientId!,
+        jsonEncode({
+          '@type': 'getUser',
+          'user_id': userId,
+          '@extra': userExtra,
+        }),
+      );
+
+      waits.add(
+        userCompleter.future.timeout(
+          const Duration(seconds: 8),
+          onTimeout: () {
+            _userNameWaiters.remove(userId);
+          },
+        ),
+      );
+    }
+
+    if (waits.isNotEmpty) {
+      await Future.wait(waits);
+    }
+
+    return userIds.map((userId) {
+      return TelegramContact(
+        id: userId,
+        name: _userNames[userId] ?? 'Unknown contact',
+      );
+    }).toList();
+  }
+
+  /// Adds a Telegram contact using an international phone number.
+  Future<void> addContact({
+    required String firstName,
+    String lastName = '',
+    required String phoneNumber,
+  }) async {
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
+      throw StateError('Connect Telegram before adding contacts.');
+    }
+
+    final cleanFirstName = firstName.trim();
+    final cleanLastName = lastName.trim();
+    final cleanPhone = phoneNumber.replaceAll(
+      RegExp(r'[\s()-]'),
+      '',
+    );
+
+    if (cleanFirstName.isEmpty) {
+      throw ArgumentError('Contact first name cannot be empty.');
+    }
+
+    if (!RegExp(r'^\+[1-9]\d{7,14}$').hasMatch(cleanPhone)) {
+      throw ArgumentError(
+        'Enter the phone number in international format, '
+        'including the country code, for example +2519XXXXXXXX.',
+      );
+    }
+
+    final extra =
+        'voicemate_add_contact_${DateTime.now().microsecondsSinceEpoch}';
+
+    final completer = Completer<void>();
+    _pendingAddContactRequests[extra] = completer;
+
+    TdPlugin.instance.tdSend(
+      _clientId!,
+      jsonEncode({
+        '@type': 'addContact',
+        'contact': {
+          '@type': 'contact',
+          'phone_number': cleanPhone,
+          'first_name': cleanFirstName,
+          'last_name': cleanLastName,
+          'vcard': '',
+          'user_id': 0,
+        },
+        'share_phone_number': false,
+        '@extra': extra,
+      }),
+    );
+
+    await completer.future.timeout(
+      const Duration(seconds: 30),
+    );
+
+    _setStatus('Telegram contact added successfully.');
   }
 
   /// Requests the main Telegram chat list.
