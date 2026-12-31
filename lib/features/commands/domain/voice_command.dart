@@ -1,4 +1,3 @@
-
 enum VoiceIntent {
   sendMessage,
   readMessages,
@@ -14,6 +13,7 @@ enum VoiceIntent {
   cancel,
   stop,
   changeLanguage,
+  goHome,
   unknown,
 }
 

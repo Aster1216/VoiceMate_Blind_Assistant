@@ -17,7 +17,7 @@ import '../telegram/data/tdlib_service.dart';
 import '../telegram/presentation/telegram_chat_screen.dart';
 import '../telegram/presentation/telegram_login_screen.dart';
 
-enum _VoiceMatePage { chats, unread, groups, contacts, settings }
+enum _VoiceMatePage { chats, unread, groups, channels, contacts, settings }
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
@@ -59,7 +59,13 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _isProcessingResult = false;
   bool _usingAmharicBackend = false;
   bool _telegramConnected = false;
+  bool _awaitingTelegramLogoutConfirmation = false;
   bool _awaitingMessageRecipient = false;
+  bool _awaitingVoiceMessageRecipient = false;
+  List<TelegramChat> _pendingContactChoices = <TelegramChat>[];
+  bool _awaitingContactChoice = false;
+  bool _contactChoiceStartsComposing = false;
+  bool _contactChoiceStartsVoiceMessage = false;
   int _lastObservedUnreadTotal = 0;
   int _lastAnnouncedUnreadTotal = 0;
   Timer? _unreadAnnouncementTimer;
@@ -74,6 +80,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _statusMessage = '';
 
   Future<void> _responseSpeechFuture = Future<void>.value();
+  int _responseSpeechGeneration = 0;
 
   bool get _am => widget.language == AppLanguage.amharic;
 
@@ -282,13 +289,28 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
-  Future<void> _speakResponseAmharic(String text) async {
-    if (_amharicApiUrl.isEmpty) {
-      debugPrint(
-        'VOICEMATE RESPONSE TTS: AMHARIC_API_URL is not configured.',
-      );
-      return;
+  Future<void> _stopResponseSpeech() async {
+    // Invalidate any speech request that is still running.
+    _responseSpeechGeneration++;
+
+    try {
+      await _responseTts.stop();
+    } catch (error) {
+      debugPrint('VOICEMATE: Could not stop English speech: $error');
     }
+
+    try {
+      await _responseAudioPlayer.stop();
+    } catch (error) {
+      debugPrint('VOICEMATE: Could not stop Amharic speech: $error');
+    }
+  }
+
+  Future<void> _speakResponseAmharic(
+    String text,
+    int generation,
+  ) async {
+    if (_amharicApiUrl.isEmpty) return;
 
     final baseUrl = _amharicApiUrl.replaceAll(RegExp(r'/$'), '');
     final uri = Uri.parse('$baseUrl/synthesize');
@@ -304,25 +326,16 @@ class _HomeScreenState extends State<HomeScreen> {
         )
         .timeout(const Duration(seconds: 60));
 
+    // A newer page or announcement has interrupted this request.
+    if (!mounted || generation != _responseSpeechGeneration) return;
+
     if (response.statusCode != 200) {
-      String errorMessage = response.body;
-
-      try {
-        final decoded = jsonDecode(response.body);
-
-        if (decoded is Map && decoded['detail'] != null) {
-          errorMessage = decoded['detail'].toString();
-        }
-      } catch (_) {
-        // Keep the original response body.
-      }
-
-      throw Exception(
-        'Amharic TTS failed (${response.statusCode}): $errorMessage',
-      );
+      throw Exception('Amharic TTS failed: ${response.statusCode}');
     }
 
-    final completion = _responseAudioPlayer.onPlayerComplete.first;
+    final completion = _responseAudioPlayer.onPlayerStateChanged.firstWhere(
+      (state) => state == PlayerState.completed || state == PlayerState.stopped,
+    );
 
     await _responseAudioPlayer.play(
       BytesSource(response.bodyBytes),
@@ -331,39 +344,190 @@ class _HomeScreenState extends State<HomeScreen> {
     await completion;
   }
 
+  String _amharicDigit(int digit) {
+    const digits = [
+      'ዜሮ',
+      'አንድ',
+      'ሁለት',
+      'ሶስት',
+      'አራት',
+      'አምስት',
+      'ስድስት',
+      'ሰባት',
+      'ስምንት',
+      'ዘጠኝ',
+    ];
+    return digits[digit];
+  }
+
+  String _underHundredAmharic(int number) {
+    const units = [
+      '',
+      'አንድ',
+      'ሁለት',
+      'ሶስት',
+      'አራት',
+      'አምስት',
+      'ስድስት',
+      'ሰባት',
+      'ስምንት',
+      'ዘጠኝ',
+    ];
+
+    const tens = [
+      '',
+      'አስር',
+      'ሃያ',
+      'ሰላሳ',
+      'አርባ',
+      'ሃምሳ',
+      'ስልሳ',
+      'ሰባ',
+      'ሰማንያ',
+      'ዘጠና',
+    ];
+
+    if (number == 0) return '';
+    if (number < 10) return units[number];
+    if (number == 10) return 'አስር';
+
+    if (number < 20) {
+      return 'አስራ ${units[number - 10]}';
+    }
+
+    final ten = number ~/ 10;
+    final remainder = number % 10;
+
+    return remainder == 0 ? tens[ten] : '${tens[ten]} ${units[remainder]}';
+  }
+
+  String _underThousandAmharic(int number) {
+    if (number < 100) {
+      return _underHundredAmharic(number);
+    }
+
+    final hundreds = number ~/ 100;
+    final remainder = number % 100;
+
+    final prefix =
+        hundreds == 1 ? 'መቶ' : '${_underHundredAmharic(hundreds)} መቶ';
+
+    return remainder == 0
+        ? prefix
+        : '$prefix ${_underHundredAmharic(remainder)}';
+  }
+
+  String _numberToAmharic(int number) {
+    if (number == 0) return 'ዜሮ';
+    if (number < 0) return 'ማይነስ ${_numberToAmharic(-number)}';
+
+    if (number < 1000) {
+      return _underThousandAmharic(number);
+    }
+
+    if (number < 1000000) {
+      final thousands = number ~/ 1000;
+      final remainder = number % 1000;
+
+      final prefix =
+          thousands == 1 ? 'አንድ ሺህ' : '${_underThousandAmharic(thousands)} ሺህ';
+
+      return remainder == 0
+          ? prefix
+          : '$prefix ${_underThousandAmharic(remainder)}';
+    }
+
+    if (number < 1000000000) {
+      final millions = number ~/ 1000000;
+      final remainder = number % 1000000;
+
+      final prefix = '${_numberToAmharic(millions)} ሚሊዮን';
+
+      return remainder == 0 ? prefix : '$prefix ${_numberToAmharic(remainder)}';
+    }
+
+    final billions = number ~/ 1000000000;
+    final remainder = number % 1000000000;
+
+    final prefix = '${_numberToAmharic(billions)} ቢሊዮን';
+
+    return remainder == 0 ? prefix : '$prefix ${_numberToAmharic(remainder)}';
+  }
+
+  String _convertNumbersForAmharicSpeech(String text) {
+    final numberPattern = RegExp(
+      r'(?<![A-Za-z])\d[\d,]*(?:\.\d+)?(?![A-Za-z])',
+    );
+
+    return text.replaceAllMapped(numberPattern, (match) {
+      final original = match.group(0)!;
+      final normalized = original.replaceAll(',', '');
+
+      final parts = normalized.split('.');
+      final integerPart = parts.first;
+
+      // Preserve leading zeros and read long phone-like numbers digit by digit.
+      if (integerPart.length >= 7 ||
+          (integerPart.length > 1 && integerPart.startsWith('0'))) {
+        final spokenDigits = integerPart
+            .split('')
+            .map((digit) => _amharicDigit(int.parse(digit)))
+            .join(' ');
+
+        if (parts.length == 1) return spokenDigits;
+
+        final decimalDigits = parts[1]
+            .split('')
+            .map((digit) => _amharicDigit(int.parse(digit)))
+            .join(' ');
+
+        return '$spokenDigits ነጥብ $decimalDigits';
+      }
+
+      final value = int.tryParse(integerPart);
+      if (value == null) return original;
+
+      final spokenInteger = _numberToAmharic(value);
+
+      if (parts.length == 1) return spokenInteger;
+
+      final decimalDigits = parts[1]
+          .split('')
+          .map((digit) => _amharicDigit(int.parse(digit)))
+          .join(' ');
+
+      return '$spokenInteger ነጥብ $decimalDigits';
+    });
+  }
+
   Future<void> _speakResponse(String text) async {
     final trimmedText = text.trim();
+    if (trimmedText.isEmpty || !mounted) return;
 
-    if (trimmedText.isEmpty) return;
+    final generation = ++_responseSpeechGeneration;
 
     try {
       await _responseTts.stop();
       await _responseAudioPlayer.stop();
 
-      final segments = _splitResponseByLanguage(trimmedText);
+      if (!mounted || generation != _responseSpeechGeneration) return;
 
-      if (segments.isEmpty) return;
+      final speechText =
+          _am ? _convertNumbersForAmharicSpeech(trimmedText) : trimmedText;
 
-      debugPrint(
-        'VOICEMATE RESPONSE TTS: ${segments.length} language segment(s)',
-      );
+      final segments = _splitResponseByLanguage(speechText);
 
       for (final segment in segments) {
-        if (!mounted) return;
+        if (!mounted || generation != _responseSpeechGeneration) return;
 
-        final isAmharic = segment.key;
-        final segmentText = segment.value;
-
-        debugPrint(
-          'VOICEMATE RESPONSE TTS: '
-          '${isAmharic ? "Amharic" : "English"}: $segmentText',
-        );
-
-        if (isAmharic) {
-          await _speakResponseAmharic(segmentText);
+        if (segment.key) {
+          await _speakResponseAmharic(segment.value, generation);
         } else {
           await _selectResponseEnglishVoice();
-          await _responseTts.speak(segmentText);
+
+          if (!mounted || generation != _responseSpeechGeneration) return;
+
+          await _responseTts.speak(segment.value);
         }
       }
     } catch (error) {
@@ -516,8 +680,8 @@ class _HomeScreenState extends State<HomeScreen> {
             child: Center(
               child: ConstrainedBox(
                 constraints: const BoxConstraints(maxWidth: 560),
-                child: Padding(
-                  padding: const EdgeInsets.fromLTRB(24, 28, 24, 30),
+                child: SingleChildScrollView(
+                  padding: const EdgeInsets.fromLTRB(24, 20, 24, 24),
                   child: Column(
                     mainAxisAlignment: MainAxisAlignment.center,
                     crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -543,7 +707,7 @@ class _HomeScreenState extends State<HomeScreen> {
                         textAlign: TextAlign.center,
                         style: const TextStyle(color: mutedColor, fontSize: 16),
                       ),
-                      const Spacer(),
+                      const SizedBox(height: 20),
                       Center(
                         child: Semantics(
                           button: true,
@@ -667,7 +831,7 @@ class _HomeScreenState extends State<HomeScreen> {
                           ),
                         ),
                       ],
-                      const Spacer(),
+                      const SizedBox(height: 20),
                     ],
                   ),
                 ),
@@ -707,6 +871,12 @@ class _HomeScreenState extends State<HomeScreen> {
         label: 'Groups',
         amharicLabel: 'ቡድኖች',
         icon: Icons.groups_outlined,
+      ),
+      (
+        page: _VoiceMatePage.channels,
+        label: 'Channels',
+        amharicLabel: 'ቻናሎች',
+        icon: Icons.campaign_outlined,
       ),
       (
         page: _VoiceMatePage.contacts,
@@ -840,6 +1010,8 @@ class _HomeScreenState extends State<HomeScreen> {
         return _am ? 'ያልተነበቡ መልዕክቶች' : 'Unread Messages';
       case _VoiceMatePage.groups:
         return _am ? 'ቡድኖች' : 'Groups';
+      case _VoiceMatePage.channels:
+        return _am ? 'ቻናሎች' : 'Channels';
       case _VoiceMatePage.contacts:
         return _am ? 'እውቂያዎች' : 'Contacts';
       case _VoiceMatePage.settings:
@@ -1047,28 +1219,19 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    TelegramChat? selected;
     final exact = matches
         .where((chat) => chat.title.trim().toLowerCase() == query)
         .toList();
-    if (exact.length == 1) {
-      selected = exact.first;
-    } else if (matches.length == 1) {
-      selected = matches.first;
-    } else {
-      selected = await _chooseChat(
-        chats: matches,
-        title: _am ? 'የትኛውን እውቂያ ይፈልጋሉ?' : 'Which contact did you mean?',
+    final candidates = exact.isNotEmpty ? exact : matches;
+    if (candidates.length > 1) {
+      await _requestVoiceContactChoice(
+        candidates,
+        startsComposing: false,
       );
+      return;
     }
-    if (!mounted || selected == null) return;
 
-    _setStatus(_am
-        ? '${selected.title} ተገኝቷል። ውይይቱን እከፍታለሁ።'
-        : 'Found ${selected.title}. Opening the conversation.');
-    await _responseSpeechFuture;
-    if (!mounted) return;
-    _openChat(selected, autoRead: true, readLatestOnly: true);
+    await _openSelectedContact(candidates.first, startsComposing: false);
   }
 
   bool _isReadUnreadCommand(String spokenText) {
@@ -1237,6 +1400,8 @@ class _HomeScreenState extends State<HomeScreen> {
         return _am ? 'አዲስ መልዕክት የለም።' : 'You have no unread messages.';
       case _VoiceMatePage.groups:
         return _am ? 'ምንም ቡድን የለዎትም።' : 'You have no groups.';
+      case _VoiceMatePage.channels:
+        return _am ? 'ምንም ቻናል የለዎትም።' : 'You have no channels.';
       case _VoiceMatePage.contacts:
         return _am ? 'ምንም እውቂያ አልተገኘም።' : 'You have no contacts.';
       case _VoiceMatePage.settings:
@@ -1244,7 +1409,12 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  Future<void> _openCollectionPage(_VoiceMatePage page) async {
+  Future<void> _openCollectionPage(
+    _VoiceMatePage page, {
+    bool announcePage = true,
+  }) async {
+    await _stopResponseSpeech();
+
     if (page == _VoiceMatePage.settings) {
       _openSettingsPage();
       return;
@@ -1274,9 +1444,11 @@ class _HomeScreenState extends State<HomeScreen> {
         case _VoiceMatePage.groups:
           pageChats = _telegramChats.where(_isGroupChat).toList();
           break;
+        case _VoiceMatePage.channels:
+          pageChats = _telegramChats.where(_isChannelChat).toList();
+          break;
         case _VoiceMatePage.contacts:
-          pageChats =
-              _telegramChats.where((chat) => !_isGroupChat(chat)).toList();
+          pageChats = _telegramChats.where(_isPrivateChat).toList();
           break;
         case _VoiceMatePage.settings:
           _openSettingsPage();
@@ -1300,7 +1472,14 @@ class _HomeScreenState extends State<HomeScreen> {
             onChatSelected: (chat) =>
                 _openChat(chat, autoRead: true, readLatestOnly: true),
             onMicPressed: () => _beginPageVoiceNavigation(page: page),
-            onPageOpened: () => _announcePageVoiceNavigation(page),
+            onPageOpened: () {
+              if (announcePage) {
+                _announcePageVoiceNavigation(page);
+              }
+            },
+            onPageClosed: () {
+              unawaited(_stopResponseSpeech());
+            },
             onRefresh: () async {
               await _telegramService.refreshChats();
               if (mounted) {
@@ -1310,10 +1489,6 @@ class _HomeScreenState extends State<HomeScreen> {
           ),
         ),
       );
-
-      if (pageChats.isEmpty) {
-        _setStatus(_emptyPageMessage(page));
-      }
     } catch (error) {
       _setStatus(_am
           ? 'ገጹን መክፈት አልተቻለም። $error'
@@ -1321,12 +1496,80 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
+  Map<String, dynamic>? _getChatType(TelegramChat chat) {
+    final type = chat.rawData['type'];
+
+    if (type is Map) {
+      return Map<String, dynamic>.from(type);
+    }
+
+    return null;
+  }
+
   bool _isGroupChat(TelegramChat chat) {
-    final raw = jsonEncode(chat.rawData).toLowerCase();
-    return raw.contains('chattypebasicgroup') ||
-        raw.contains('chattypesupergroup') ||
-        raw.contains('basicgroup') ||
-        raw.contains('supergroup');
+    final type = _getChatType(chat);
+    if (type == null) return false;
+
+    final typeName = type['@type'];
+
+    if (typeName == 'chatTypeBasicGroup') {
+      return true;
+    }
+
+    if (typeName == 'chatTypeSupergroup') {
+      return type['is_channel'] != true;
+    }
+
+    return false;
+  }
+
+  bool _isChannelChat(TelegramChat chat) {
+    final type = _getChatType(chat);
+
+    return type?['@type'] == 'chatTypeSupergroup' &&
+        type?['is_channel'] == true;
+  }
+
+  bool _isPrivateChat(TelegramChat chat) {
+    final type = _getChatType(chat);
+    return type?['@type'] == 'chatTypePrivate';
+  }
+
+  Future<bool> _performTelegramLogout() async {
+    try {
+      await _telegramService.logOut();
+
+      if (!mounted) return false;
+
+      await _speakResponse(
+        _languageNotifier.value == AppLanguage.amharic
+            ? 'ከቴሌግራም መውጣት ጀምሯል።'
+            : 'Logging out of Telegram.',
+      );
+
+      return true;
+    } catch (error) {
+      if (!mounted) return false;
+
+      await _speakResponse(
+        _languageNotifier.value == AppLanguage.amharic
+            ? 'ከቴሌግራም መውጣት አልተሳካም።'
+            : 'Telegram logout failed.',
+      );
+
+      debugPrint('VOICEMATE: Telegram logout error: $error');
+
+      return false;
+    }
+  }
+
+  Future<void> _logoutTelegram() async {
+    final started = await _performTelegramLogout();
+
+    if (!started || !mounted) return;
+
+    // Settings logout returns to Home.
+    Navigator.of(context).pop();
   }
 
   void _openSettingsPage() {
@@ -1340,6 +1583,8 @@ class _HomeScreenState extends State<HomeScreen> {
           },
           onMicPressed: () =>
               _beginPageVoiceNavigation(page: _VoiceMatePage.settings),
+          isTelegramConnected: _telegramConnected,
+          onLogout: _logoutTelegram,
         ),
       ),
     );
@@ -1362,6 +1607,10 @@ class _HomeScreenState extends State<HomeScreen> {
         return _am
             ? 'ቡድኖች ገጽ ላይ ነዎት። ቡድኖቼን ዘርዝር ወይም ቡድኖቼን አሳይ ይበሉ። ቡድን ለመክፈት ስሙን ከዚያ ክፈት ይበሉ፣ ወይም የቡድን መልዕክቶችን አንብብ ይበሉ።'
             : 'You are on Groups. Say list my groups or show my groups. To open one, say open followed by its name. You can also say read group messages to open the most recently active group and read its latest message.';
+      case _VoiceMatePage.channels:
+        return _am
+            ? 'ቻናሎች ገጽ ላይ ነዎት። ቻናሎቼን ዘርዝር ወይም ቻናል ክፈት ከዚያ የቻናሉን ስም ይበሉ።'
+            : 'You are on Channels. Say list my channels or open channel followed by its name.';
       case _VoiceMatePage.contacts:
         return _am
             ? 'እውቂያዎች ገጽ ላይ ነዎት። እውቂያ ፈልግ ከዚያ የእውቂያውን ስም ይናገሩ። ወይም እውቂያዎቼን ዘርዝር ይበሉ።'
@@ -1373,10 +1622,17 @@ class _HomeScreenState extends State<HomeScreen> {
     }
   }
 
-  void _announcePageVoiceNavigation(_VoiceMatePage page) {
+  void _announcePageVoiceNavigation(
+    _VoiceMatePage page, {
+    bool isEmpty = false,
+  }) {
+    final emptyUnreadNotice = page == _VoiceMatePage.unread && isEmpty
+        ? (_am ? 'ያልተነበቡ ውይይቶች የሉም። ' : 'There are no unread conversations. ')
+        : '';
+
     final announcement = _am
-        ? '${_pageTitle(page)} ገጽ ተከፍቷል። ትልቁ የድምፅ መቆጣጠሪያ ቁልፍ ከታች በቀኝ በኩል ነው። አንድ ጊዜ ይንኩ፣ መመሪያውን ያዳምጡ፣ ትእዛዝዎን ይናገሩ፣ ከዚያ እንደገና ይንኩ።'
-        : '${_pageTitle(page)} page opened. The large Voice Navigation button is at the bottom right. You can also tap an open area of this page, away from buttons and list items, to start voice navigation. Tap again to finish.';
+        ? '$emptyUnreadNotice${_pageTitle(page)} ገጽ ተከፍቷል። ትልቁ የድምፅ መቆጣጠሪያ ቁልፍ ከታች በቀኝ በኩል ነው። አንድ ጊዜ ይንኩ፣ መመሪያውን ያዳምጡ፣ ትእዛዝዎን ይናገሩ፣ ከዚያ እንደገና ይንኩ።'
+        : '$emptyUnreadNotice${_pageTitle(page)} page opened. The large Voice Navigation button is at the bottom right. You can also tap an open area of this page, away from buttons and list items, to start voice navigation. Tap again to finish.';
     _setStatus(announcement);
   }
 
@@ -1384,23 +1640,27 @@ class _HomeScreenState extends State<HomeScreen> {
     required _VoiceMatePage page,
   }) async {
     if (_isInitializing) return;
-    if (_listeningForNavigation &&
-        _voicePageContext == page &&
-        _recognizedText.trim().isNotEmpty) {
-      await _toggleListening();
-      return;
-    }
+
+    // If already listening, the second tap finishes voice capture.
     if (_isListening) {
       await _toggleListening();
       return;
     }
 
+    // Immediately cancel any ongoing page announcement or response.
+    await _stopResponseSpeech();
+
+    if (!mounted || _isInitializing || _isListening) return;
+
     _voicePageContext = page;
     _listeningForNavigation = true;
     _recognizedText = '';
-    _setStatus(_pageVoicePrompt(page));
-    await _responseSpeechFuture;
+
+    // Allow Android audio playback to stop before recording.
+    await Future.delayed(const Duration(milliseconds: 250));
+
     if (!mounted || _isInitializing || _isListening) return;
+
     await _toggleListening();
   }
 
@@ -1623,8 +1883,9 @@ class _HomeScreenState extends State<HomeScreen> {
         compact == 'ቡድኖችንክፈት' ||
         compact == 'ቡድንአንብብ';
 
-    if (groupName == null && !genericRead && !genericOpen && !listGroups)
+    if (groupName == null && !genericRead && !genericOpen && !listGroups) {
       return false;
+    }
 
     if (!_telegramConnected) {
       _showConnectFirstMessage();
@@ -1802,8 +2063,10 @@ class _HomeScreenState extends State<HomeScreen> {
         return _telegramChats.where((chat) => chat.unreadCount > 0).toList();
       case _VoiceMatePage.groups:
         return _telegramChats.where(_isGroupChat).toList();
+      case _VoiceMatePage.channels:
+        return _telegramChats.where(_isChannelChat).toList();
       case _VoiceMatePage.contacts:
-        return _telegramChats.where((chat) => !_isGroupChat(chat)).toList();
+        return _telegramChats.where(_isPrivateChat).toList();
       case _VoiceMatePage.settings:
         return const <TelegramChat>[];
     }
@@ -1882,14 +2145,20 @@ class _HomeScreenState extends State<HomeScreen> {
           'ማሳወቂያ',
         ].any(compact.contains);
 
-    final asksForGroups =
-        RegExp(r'\b(groups?|channels?)\b').hasMatch(normalized) ||
-            [
-              'ቡድኖች',
-              'ቡድን',
-              'ግሩፖች',
-              'ግሩፕ',
-            ].any(compact.contains);
+    final asksForGroups = RegExp(r'\bgroups?\b').hasMatch(normalized) ||
+        [
+          'ቡድኖች',
+          'ቡድን',
+          'ግሩፖች',
+          'ግሩፕ',
+        ].any(compact.contains);
+
+    final asksForChannels = RegExp(r'\bchannels?\b').hasMatch(normalized) ||
+        [
+          'ቻናሎች',
+          'ቻናል',
+          'ቻነሎች',
+        ].any(compact.contains);
 
     final asksForContacts =
         RegExp(r'\b(contacts?|people|my contacts)\b').hasMatch(normalized) ||
@@ -1929,6 +2198,8 @@ class _HomeScreenState extends State<HomeScreen> {
       page = _VoiceMatePage.unread;
     } else if (asksForGroups) {
       page = _VoiceMatePage.groups;
+    } else if (asksForChannels) {
+      page = _VoiceMatePage.channels;
     } else if (asksForContacts) {
       page = _VoiceMatePage.contacts;
     } else if (asksForSettings) {
@@ -1977,8 +2248,11 @@ class _HomeScreenState extends State<HomeScreen> {
     bool readLatestOnly = false,
     bool startComposingMessage = false,
   }) {
-    Navigator.of(context).push(
-      MaterialPageRoute<void>(
+    unawaited(_stopResponseSpeech());
+
+    Navigator.of(context)
+        .push<String>(
+      MaterialPageRoute<String>(
         builder: (_) => TelegramChatScreen(
           chat: chat,
           service: _telegramService,
@@ -1988,7 +2262,18 @@ class _HomeScreenState extends State<HomeScreen> {
           startComposingMessage: startComposingMessage,
         ),
       ),
-    );
+    )
+        .then((result) {
+      if (!mounted || result != 'goHome') return;
+
+      // Remove intermediate pages and return directly to Home.
+      Navigator.of(context).popUntil((route) => route.isFirst);
+
+      final response =
+          _am ? 'ወደ መነሻ ገጽ ተመልሰዋል።' : 'You returned to the Home page.';
+
+      _setStatus(response);
+    });
   }
 
   Future<TelegramChat?> _chooseChat({
@@ -2106,6 +2391,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _handleOpenNamedChat(
     String? contactName, {
     bool startComposingMessage = false,
+    bool startVoiceMessage = false,
   }) async {
     if (!_telegramConnected) {
       _setStatus(
@@ -2183,38 +2469,262 @@ class _HomeScreenState extends State<HomeScreen> {
       return;
     }
 
-    TelegramChat? selectedChat;
-
-    if (matches.length == 1) {
-      selectedChat = matches.first;
-    } else {
-      selectedChat = await _chooseChat(
-        chats: matches,
-        title: _am ? '$query ጋር የሚዛመዱ ውይይቶች' : 'Which "$query" conversation?',
+    if (matches.length > 1) {
+      await _requestVoiceContactChoice(
+        matches,
+        startsComposing: startComposingMessage,
+        startsVoiceMessage: startVoiceMessage,
       );
+      return;
     }
 
-    if (!mounted || selectedChat == null) return;
-
-    _setStatus(
-      startComposingMessage
-          ? (_responseLanguage == 'am'
-              ? '${selectedChat.title} ጋር ውይይት እየከፈትኩ ነው። መልዕክትዎን ለመናገር ይዘጋጁ።'
-              : 'Opening your chat with ${selectedChat.title}. Get ready to dictate your message.')
-          : (_responseLanguage == 'am'
-              ? '${selectedChat.title} ውይይት ተከፍቷል። የመጨረሻው መልዕክት ይነበባል።'
-              : 'Opened ${selectedChat.title}. Reading its latest message.'),
+    await _openSelectedContact(
+      matches.first,
+      startsComposing: startComposingMessage,
+      startsVoiceMessage: startVoiceMessage,
     );
+  }
 
+  Future<void> _requestVoiceContactChoice(
+    List<TelegramChat> choices, {
+    required bool startsComposing,
+    bool startsVoiceMessage = false,
+  }) async {
+    _pendingContactChoices = List<TelegramChat>.of(choices);
+    _awaitingContactChoice = true;
+    _contactChoiceStartsComposing = startsComposing;
+    _contactChoiceStartsVoiceMessage = startsVoiceMessage;
+
+    final options = <String>[];
+    for (var index = 0; index < choices.length; index++) {
+      final chat = choices[index];
+      final detail = _contactDisambiguator(chat);
+      options.add(_am
+          ? 'ምርጫ ${index + 1}: ${chat.title}${detail.isEmpty ? '' : ', $detail'}'
+          : 'Option ${index + 1}: ${chat.title}${detail.isEmpty ? '' : ', $detail'}');
+    }
+
+    final prompt = _am
+        ? 'ተመሳሳይ ስም ያላቸው ከአንድ በላይ ውይይቶች ተገኝተዋል። ${options.join('። ')}። የሚፈልጉትን ለመክፈት አንደኛ ወይም ሁለተኛ ወይም የምርጫ ቁጥሩን ይበሉ። ለመሰረዝ ይቅር ይበሉ።'
+        : 'I found more than one matching conversation. ${options.join('. ')}. Say first, second, or the option number to choose. Say cancel to stop.';
+    _setStatus(prompt);
+  }
+
+  String _contactDisambiguator(TelegramChat chat) {
+    try {
+      final raw = chat.rawData;
+      final candidates = <dynamic>[
+        raw['username'],
+        raw['userName'],
+        raw['phoneNumber'],
+        raw['phone_number'],
+      ];
+      for (final value in candidates) {
+        final text = value?.toString().trim() ?? '';
+        if (text.isNotEmpty && text.toLowerCase() != 'null') {
+          return text.startsWith('@')
+              ? text
+              : (text.contains(RegExp(r'\d')) ? text : '@$text');
+        }
+      }
+      final type = raw['type'];
+      if (type is Map) {
+        final userId = type['userId'] ?? type['user_id'];
+        if (userId != null) return _am ? 'መለያ $userId' : 'user ID $userId';
+      }
+    } catch (_) {
+      // A missing optional username/phone must not prevent voice selection.
+    }
+    return '';
+  }
+
+  Future<void> _handleContactChoiceUtterance(String spokenText) async {
+    final value = spokenText
+        .toLowerCase()
+        .replaceAll('’', "'")
+        .replaceAll(RegExp(r'[፣።፡፦,!.?;:]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final compact = value.replaceAll(' ', '');
+
+    final cancel = value == 'cancel' ||
+        value == 'stop' ||
+        value == 'no' ||
+        compact == 'ይቅር' ||
+        compact == 'ሰርዝ' ||
+        compact == 'አቁም';
+    if (cancel) {
+      _pendingContactChoices = <TelegramChat>[];
+      _awaitingContactChoice = false;
+      _contactChoiceStartsComposing = false;
+      _contactChoiceStartsVoiceMessage = false;
+      _setStatus(_am ? 'የእውቂያ ምርጫው ተሰርዟል።' : 'Contact selection cancelled.');
+      return;
+    }
+
+    final numberWords = <String, int>{
+      'first': 1,
+      'one': 1,
+      '1': 1,
+      'number one': 1,
+      'option one': 1,
+      'second': 2,
+      'two': 2,
+      '2': 2,
+      'number two': 2,
+      'option two': 2,
+      'third': 3,
+      'three': 3,
+      '3': 3,
+      'number three': 3,
+      'option three': 3,
+      'fourth': 4,
+      'four': 4,
+      '4': 4,
+      'fifth': 5,
+      'five': 5,
+      '5': 5,
+      'sixth': 6,
+      'six': 6,
+      '6': 6,
+      'seventh': 7,
+      'seven': 7,
+      '7': 7,
+      'eighth': 8,
+      'eight': 8,
+      '8': 8,
+      'ninth': 9,
+      'nine': 9,
+      '9': 9,
+      'tenth': 10,
+      'ten': 10,
+      '10': 10,
+      'አንደኛ': 1,
+      'አንድ': 1,
+      '1ኛ': 1,
+      'ሁለተኛ': 2,
+      'ሁለት': 2,
+      '2ኛ': 2,
+      'ሶስተኛ': 3,
+      'ሦስተኛ': 3,
+      'ሶስት': 3,
+      '3ኛ': 3,
+      'አራተኛ': 4,
+      'አራት': 4,
+      '4ኛ': 4,
+      'አምስተኛ': 5,
+      'አምስት': 5,
+      '5ኛ': 5,
+    };
+    int? selectedNumber = numberWords[value] ?? numberWords[compact];
+    if (selectedNumber == null) {
+      // Speech recognizers sometimes add short framing words such as
+      // "the first one" or "I choose second" around the option itself.
+      if (RegExp(r'\b(first|one)\b').hasMatch(value) ||
+          compact.contains('አንደኛ')) {
+        selectedNumber = 1;
+      } else if (RegExp(r'\b(second|two)\b').hasMatch(value) ||
+          compact.contains('ሁለተኛ')) {
+        selectedNumber = 2;
+      } else if (RegExp(r'\b(third|three)\b').hasMatch(value) ||
+          compact.contains('ሶስተኛ') ||
+          compact.contains('ሦስተኛ')) {
+        selectedNumber = 3;
+      } else if (RegExp(r'\b(fourth|four)\b').hasMatch(value) ||
+          compact.contains('አራተኛ')) {
+        selectedNumber = 4;
+      } else if (RegExp(r'\b(fifth|five)\b').hasMatch(value) ||
+          compact.contains('አምስተኛ')) {
+        selectedNumber = 5;
+      }
+    }
+    if (selectedNumber == null) {
+      final match =
+          RegExp(r'^(?:option|number|choice)?\s*(\d+)$').firstMatch(value);
+      if (match != null) selectedNumber = int.tryParse(match.group(1)!);
+    }
+
+    if (selectedNumber == null ||
+        selectedNumber < 1 ||
+        selectedNumber > _pendingContactChoices.length) {
+      _setStatus(_am
+          ? 'እባክዎ ከተነገሩት ምርጫዎች ቁጥር ይበሉ። ለመሰረዝ ይቅር ይበሉ።'
+          : 'Please say a valid option number, such as first or second. Say cancel to stop.');
+      return;
+    }
+
+    final selected = _pendingContactChoices[selectedNumber - 1];
+    final startsComposing = _contactChoiceStartsComposing;
+    final startsVoiceMessage = _contactChoiceStartsVoiceMessage;
+    _pendingContactChoices = <TelegramChat>[];
+    _awaitingContactChoice = false;
+    _contactChoiceStartsComposing = false;
+    _contactChoiceStartsVoiceMessage = false;
+    await _openSelectedContact(
+      selected,
+      startsComposing: startsComposing,
+      startsVoiceMessage: startsVoiceMessage,
+    );
+  }
+
+  Future<void> _stopHomeVoiceCaptureBeforeNavigation() async {
+    await _stopResponseSpeech();
+
+    // Clear old speech before opening another screen.
+    final wasUsingAmharic = _usingAmharicBackend;
+
+    _usingAmharicBackend = false;
+    _recognizedText = '';
+
+    _listeningForNavigation = false;
+    _voicePageContext = null;
+    _pendingNavigationPage = null;
+
+    if (mounted) {
+      setState(() {
+        _isListening = false;
+      });
+    }
+
+    try {
+      if (wasUsingAmharic) {
+        // Stop the Amharic recording and discard its transcription.
+        await _amharicSpeechApi.stopAndTranscribe();
+      } else if (_speech.isListening) {
+        // Cancel instead of processing any leftover navigation command.
+        await _speech.cancel();
+      }
+    } catch (error) {
+      debugPrint('VOICEMATE: Could not stop HomeScreen listening: $error');
+    }
+  }
+
+  Future<void> _openSelectedContact(
+    TelegramChat chat, {
+    required bool startsComposing,
+    bool startsVoiceMessage = false,
+  }) async {
+    await _stopHomeVoiceCaptureBeforeNavigation();
+
+    final voiceInstruction = _responseLanguage == 'am'
+        ? '${chat.title} ጋር ያለውን ውይይት እከፍታለሁ። የድምፅ መልዕክት ለመቅዳት በውይይቱ ውስጥ ባዶ ቦታ ላይ ተጭነው ይያዙ፣ እየተናገሩ ይቆዩ፣ ሲጨርሱ ጣትዎን ያንሱ። ከዚያ ለማዳመጥ እና ለመላክ ወይም ለመሰረዝ ይችላሉ።'
+        : 'Opening your chat with ${chat.title}. To record a voice message, press and hold an empty area in the conversation while you speak. Release your finger when you finish. Then preview it and choose Send or Delete.';
+    _setStatus(startsVoiceMessage
+        ? voiceInstruction
+        : startsComposing
+            ? (_responseLanguage == 'am'
+                ? '${chat.title} ጋር ውይይት እየከፈትኩ ነው። መልዕክትዎን ለመናገር ይዘጋጁ።'
+                : 'Opening your chat with ${chat.title}. Get ready to dictate your message.')
+            : (_responseLanguage == 'am'
+                ? '${chat.title} ውይይት ተከፍቷል። የመጨረሻው መልዕክት ይነበባል።'
+                : 'Opened ${chat.title}. Reading its latest message.'));
     await _responseSpeechFuture;
-
     if (!mounted) return;
-
     _openChat(
-      selectedChat,
-      autoRead: !startComposingMessage,
-      readLatestOnly: !startComposingMessage,
-      startComposingMessage: startComposingMessage,
+      chat,
+      autoRead: !startsComposing && !startsVoiceMessage,
+      readLatestOnly: !startsComposing && !startsVoiceMessage,
+      startComposingMessage: startsComposing,
     );
   }
 
@@ -2440,16 +2950,16 @@ class _HomeScreenState extends State<HomeScreen> {
             unawaited(_processRecognizedText(result.recognizedWords));
           }
         },
-        listenFor: _listeningForNavigation
-            ? const Duration(seconds: 60)
-            : const Duration(seconds: 15),
-        pauseFor: _listeningForNavigation
-            ? const Duration(seconds: 20)
-            : const Duration(seconds: 4),
         listenOptions: SpeechListenOptions(
           localeId: locale.localeId,
           partialResults: true,
           cancelOnError: true,
+          listenFor: _listeningForNavigation
+              ? const Duration(seconds: 60)
+              : const Duration(seconds: 15),
+          pauseFor: _listeningForNavigation
+              ? const Duration(seconds: 20)
+              : const Duration(seconds: 4),
           listenMode: ListenMode.dictation,
         ),
       );
@@ -2496,6 +3006,25 @@ class _HomeScreenState extends State<HomeScreen> {
   // VOICE COMMAND PROCESSING
   // ---------------------------------------------------------------------------
 
+  String? _extractVoiceMessageRecipient(String spokenText) {
+    final value = spokenText
+        .toLowerCase()
+        .replaceAll('’', "'")
+        .replaceAll(RegExp(r'[፣።፡፦,!.?;:]+'), ' ')
+        .replaceAll(RegExp(r'\s+'), ' ')
+        .trim();
+    final english = RegExp(
+      r'^(?:please\s+)?(?:send|record|make)\s+(?:a\s+)?voice\s+message\s+(?:to|for)\s+(.+)$',
+    ).firstMatch(value);
+    if (english != null) return english.group(1)?.trim();
+
+    final amharic = RegExp(
+      r'^ለ(.+?)\s*(?:የድምፅ|የድምጽ)\s*መል(?:ዕ|እ)ክት\s*(?:ላክ|ላኪ)$',
+    ).firstMatch(value);
+    if (amharic != null) return amharic.group(1)?.trim();
+    return null;
+  }
+
   Future<void> _processRecognizedText(String text) async {
     if (text.trim().isEmpty || !mounted || _isProcessingResult) {
       return;
@@ -2511,6 +3040,113 @@ class _HomeScreenState extends State<HomeScreen> {
           .replaceAll(RegExp(r'\s+'), ' ');
       final compactCommand =
           normalizedCommand.replaceAll(RegExp(r'[\s፣።፡፦,!.?;:]+'), '');
+
+      // Handle voice confirmation for Telegram logout before
+      // contact selection, navigation, or normal command parsing.
+      if (_awaitingTelegramLogoutConfirmation) {
+        final answer = compactCommand;
+
+        final confirmed = {
+          'yes',
+          'yeah',
+          'yep',
+          'confirm',
+          'confirmlogout',
+          'yeslogout',
+          'doit',
+          'አዎ',
+          'አዎን',
+          'እሺ',
+          'እሺውጣ',
+        }.contains(answer);
+
+        final cancelled = {
+          'no',
+          'nope',
+          'nothanks',
+          'cancel',
+          'cancellogout',
+          'dontlogout',
+          'አይ',
+          'አይደለም',
+          'ተወው',
+          'ይቅር',
+          'ሰርዝ',
+        }.contains(answer);
+
+        if (confirmed) {
+          _awaitingTelegramLogoutConfirmation = false;
+
+          if (!_telegramConnected) {
+            await _speakResponse(
+              _responseLanguage == 'am'
+                  ? 'ቴሌግራም አሁን አልተገናኘም።'
+                  : 'Telegram is already disconnected.',
+            );
+            return;
+          }
+
+          await _performTelegramLogout();
+          return;
+        }
+
+        if (cancelled) {
+          _awaitingTelegramLogoutConfirmation = false;
+
+          await _speakResponse(
+            _responseLanguage == 'am'
+                ? 'የቴሌግራም መውጣት ተሰርዟል።'
+                : 'Telegram logout cancelled. You are still connected.',
+          );
+          return;
+        }
+
+        await _speakResponse(
+          _responseLanguage == 'am'
+              ? 'እባክዎ ለማረጋገጥ አዎ ወይም ለመሰረዝ አይ ይበሉ።'
+              : 'Please say yes to log out, or no to cancel.',
+        );
+        return;
+      }
+
+      // Detect a new Telegram logout request.
+      final englishLogoutRequest = normalizedCommand.contains('telegram') &&
+          RegExp(r'\b(log ?out|logout|sign out|disconnect)\b')
+              .hasMatch(normalizedCommand);
+
+      final amharicLogoutRequest = normalizedCommand.contains('ቴሌግራም') &&
+          (normalizedCommand.contains('ውጣ') ||
+              normalizedCommand.contains('ልውጣ') ||
+              normalizedCommand.contains('መውጣት'));
+
+      if (englishLogoutRequest || amharicLogoutRequest) {
+        _responseLanguage = _am ? 'am' : 'en';
+
+        if (!_telegramConnected) {
+          await _speakResponse(
+            _responseLanguage == 'am'
+                ? 'ቴሌግራም አልተገናኘም።'
+                : 'Telegram is not connected.',
+          );
+          return;
+        }
+
+        _awaitingTelegramLogoutConfirmation = true;
+
+        await _speakResponse(
+          _responseLanguage == 'am'
+              ? 'ከቴሌግራም መውጣት ይፈልጋሉ? ለማረጋገጥ አዎ፣ ለመሰረዝ አይ ይበሉ።'
+              : 'Do you want to log out of Telegram? Say yes to confirm or no to cancel.',
+        );
+        return;
+      }
+
+      // Resolve duplicate contact names by voice before processing any new
+      // command, so the spoken number is not mistaken for a contact name.
+      if (_awaitingContactChoice) {
+        await _handleContactChoiceUtterance(text);
+        return;
+      }
 
       // The first utterance starts the send workflow. The next utterance is
       // interpreted as the recipient's name, not as a general app command.
@@ -2533,6 +3169,68 @@ class _HomeScreenState extends State<HomeScreen> {
           recipient,
           startComposingMessage: true,
         );
+        return;
+      }
+
+      // A voice-note request asks for a recipient first. The recipient utterance
+      // is routed through the same duplicate-name confirmation flow as chat opens.
+      if (_awaitingVoiceMessageRecipient) {
+        _responseLanguage = _am ? 'am' : 'en';
+        _awaitingVoiceMessageRecipient = false;
+        var recipient = text.trim();
+        recipient = recipient.replaceFirst(
+          RegExp(
+              r'^(please\s+)?(send\s+(?:a\s+)?voice\s+message\s+to|to|for)\s+',
+              caseSensitive: false),
+          '',
+        );
+        recipient = recipient.replaceFirst(RegExp(r'^ለ\s*'), '').trim();
+        final cancelVoiceRequest = recipient.toLowerCase() == 'cancel' ||
+            recipient.toLowerCase() == 'stop' ||
+            recipient == 'ይቅር' ||
+            recipient == 'ሰርዝ' ||
+            recipient == 'አቁም';
+        if (cancelVoiceRequest) {
+          _setStatus(_am
+              ? 'የድምፅ መልዕክት ጥያቄው ተሰርዟል።'
+              : 'Voice message request cancelled.');
+          return;
+        }
+        if (recipient.isEmpty) {
+          _setStatus(
+              _am ? 'የሚላኩለትን ሰው ስም ይናገሩ።' : 'Please say the recipient name.');
+          _awaitingVoiceMessageRecipient = true;
+          return;
+        }
+        await _handleOpenNamedChat(recipient, startVoiceMessage: true);
+        return;
+      }
+
+      final voiceRecipient = _extractVoiceMessageRecipient(text);
+      final startVoiceMessageWorkflow = voiceRecipient != null ||
+          normalizedCommand == 'send voice message' ||
+          normalizedCommand == 'send a voice message' ||
+          normalizedCommand == 'record voice message' ||
+          normalizedCommand == 'record a voice message' ||
+          normalizedCommand == 'make a voice message' ||
+          compactCommand == 'የድምፅመልዕክትላክ' ||
+          compactCommand == 'የድምጽመልዕክትላክ' ||
+          compactCommand == 'የድምፅመልእክትላክ' ||
+          compactCommand == 'የድምጽመልእክትላክ';
+      if (startVoiceMessageWorkflow) {
+        _responseLanguage = _am ? 'am' : 'en';
+        if (!_telegramConnected) {
+          _showConnectFirstMessage();
+          return;
+        }
+        if (voiceRecipient != null && voiceRecipient.isNotEmpty) {
+          await _handleOpenNamedChat(voiceRecipient, startVoiceMessage: true);
+        } else {
+          _awaitingVoiceMessageRecipient = true;
+          _setStatus(_am
+              ? 'የድምፅ መልዕክት ለማን መላክ ይፈልጋሉ? የእውቂያውን ስም ይናገሩ።'
+              : 'Who would you like to send a voice message to? Please say the contact name.');
+        }
         return;
       }
 
@@ -2735,6 +3433,20 @@ class _HomeScreenState extends State<HomeScreen> {
 
   Future<void> _executeVoiceCommand(VoiceCommand command) async {
     switch (command.intent) {
+      case VoiceIntent.goHome:
+        await _stopResponseSpeech();
+
+        if (!mounted) return;
+
+        Navigator.of(context).popUntil((route) => route.isFirst);
+
+        final response =
+            _am ? 'ወደ መነሻ ገጽ ተመልሰዋል።' : 'You returned to the Home page.';
+
+        _setStatus(response);
+        await _speakResponse(response);
+        break;
+
       case VoiceIntent.help:
         _setStatus(
           _responseLanguage == 'am'
@@ -2784,7 +3496,26 @@ class _HomeScreenState extends State<HomeScreen> {
         break;
 
       case VoiceIntent.readUnreadMessages:
+        await _openCollectionPage(
+          _VoiceMatePage.unread,
+          announcePage: false,
+        );
+
+        if (!mounted) return;
+
         await _readAllUnreadMessages();
+
+        if (!mounted) return;
+
+        // Wait for the unread result announcement to finish.
+        await _responseSpeechFuture;
+
+        if (!mounted) return;
+
+        _announcePageVoiceNavigation(
+          _VoiceMatePage.unread,
+          isEmpty: _telegramChats.where((chat) => chat.unreadCount > 0).isEmpty,
+        );
         break;
 
       case VoiceIntent.repeat:
@@ -2876,6 +3607,7 @@ class _VoiceMateChatListPage extends StatefulWidget {
     required this.onChatSelected,
     required this.onMicPressed,
     required this.onPageOpened,
+    required this.onPageClosed,
     required this.onRefresh,
   });
 
@@ -2886,6 +3618,7 @@ class _VoiceMateChatListPage extends StatefulWidget {
   final ValueChanged<TelegramChat> onChatSelected;
   final VoidCallback onMicPressed;
   final VoidCallback onPageOpened;
+  final VoidCallback onPageClosed;
   final Future<void> Function() onRefresh;
 
   bool get _am => language == AppLanguage.amharic;
@@ -2896,6 +3629,12 @@ class _VoiceMateChatListPage extends StatefulWidget {
 
 class _VoiceMateChatListPageState extends State<_VoiceMateChatListPage> {
   bool _announced = false;
+
+  @override
+  void dispose() {
+    widget.onPageClosed();
+    super.dispose();
+  }
 
   @override
   void didChangeDependencies() {
@@ -3041,11 +3780,15 @@ class _VoiceMateSettingsPage extends StatelessWidget {
     required this.languageNotifier,
     required this.onLanguageChanged,
     required this.onMicPressed,
+    required this.isTelegramConnected,
+    required this.onLogout,
   });
 
   final ValueListenable<AppLanguage> languageNotifier;
   final ValueChanged<AppLanguage> onLanguageChanged;
   final VoidCallback onMicPressed;
+  final bool isTelegramConnected;
+  final Future<void> Function() onLogout;
 
   @override
   Widget build(BuildContext context) {
@@ -3191,6 +3934,69 @@ class _VoiceMateSettingsPage extends StatelessWidget {
                       'Bilingual Amharic-English voice-first Telegram assistant.',
                       style: TextStyle(color: Color(0xFF9EACC5)),
                     ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Card(
+                  color: const Color(0xFF17243D),
+                  child: ListTile(
+                    enabled: isTelegramConnected,
+                    leading: const Icon(
+                      Icons.logout_rounded,
+                      color: Color(0xFFFF8A80),
+                    ),
+                    title: Text(
+                      isAmharic ? 'ከቴሌግራም ውጣ' : 'Log out of Telegram',
+                      style: const TextStyle(color: Colors.white),
+                    ),
+                    subtitle: Text(
+                      isTelegramConnected
+                          ? (isAmharic
+                              ? 'ከቴሌግራም መለያዎ ይውጡ'
+                              : 'Disconnect your Telegram account')
+                          : (isAmharic
+                              ? 'ቴሌግራም አልተገናኘም'
+                              : 'Telegram is not connected'),
+                      style: const TextStyle(color: Color(0xFF9EACC5)),
+                    ),
+                    onTap: !isTelegramConnected
+                        ? null
+                        : () async {
+                            final confirmed = await showDialog<bool>(
+                              context: context,
+                              builder: (dialogContext) => AlertDialog(
+                                backgroundColor: const Color(0xFF17243D),
+                                title: Text(
+                                  isAmharic
+                                      ? 'ከቴሌግራም መውጣት ይፈልጋሉ?'
+                                      : 'Log out of Telegram?',
+                                  style: const TextStyle(color: Colors.white),
+                                ),
+                                content: Text(
+                                  isAmharic
+                                      ? 'እርግጠኛ ነዎት?'
+                                      : 'Are you sure you want to log out?',
+                                  style: const TextStyle(color: Colors.white70),
+                                ),
+                                actions: [
+                                  TextButton(
+                                    onPressed: () =>
+                                        Navigator.of(dialogContext).pop(false),
+                                    child: Text(isAmharic ? 'ሰርዝ' : 'Cancel'),
+                                  ),
+                                  ElevatedButton(
+                                    onPressed: () =>
+                                        Navigator.of(dialogContext).pop(true),
+                                    child: Text(isAmharic ? 'ውጣ' : 'Log out'),
+                                  ),
+                                ],
+                              ),
+                            );
+
+                            if (confirmed == true) {
+                              await onLogout();
+                            }
+                          },
                   ),
                 ),
               ],

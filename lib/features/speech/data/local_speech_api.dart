@@ -1,4 +1,3 @@
-
 import 'dart:convert';
 import 'dart:io';
 
@@ -62,17 +61,15 @@ class LocalSpeechApi {
     );
 
     final streamedResponse = await request.send().timeout(
-      const Duration(seconds: 120),
-    );
+          const Duration(seconds: 120),
+        );
 
     final response = await http.Response.fromStream(streamedResponse);
-    final responseData =
-        jsonDecode(response.body) as Map<String, dynamic>;
+    final responseData = jsonDecode(response.body) as Map<String, dynamic>;
 
     if (response.statusCode != 200) {
       throw Exception(
-        responseData['detail']?.toString() ??
-            'Speech recognition failed.',
+        responseData['detail']?.toString() ?? 'Speech recognition failed.',
       );
     }
 

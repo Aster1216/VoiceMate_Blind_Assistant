@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:io' as io;
 import 'dart:math';
 
 import 'package:flutter/foundation.dart';
@@ -64,16 +65,16 @@ class TelegramChat {
   }
 
   static String _extractMessageText(dynamic message) {
-    if (message is! Map<String, dynamic>) return '';
+    if (message is! Map) return '';
 
     final content = message['content'];
-    if (content is! Map<String, dynamic>) return '';
+    if (content is! Map) return '';
 
     final type = content['@type'];
 
     if (type == 'messageText') {
       final formattedText = content['text'];
-      if (formattedText is Map<String, dynamic>) {
+      if (formattedText is Map) {
         return formattedText['text'] as String? ?? '';
       }
     }
@@ -131,6 +132,7 @@ class TelegramMessage {
     final content = json['content'];
     final contentMap =
         content is Map<String, dynamic> ? content : <String, dynamic>{};
+
     final contentType = contentMap['@type'] as String? ?? 'unknown';
 
     var messageText = '';
@@ -178,13 +180,11 @@ class TdlibService {
   TdlibService();
 
   static const int _apiId = int.fromEnvironment('TELEGRAM_API_ID');
-
   static const String _apiHash = String.fromEnvironment('TELEGRAM_API_HASH');
 
   static const FlutterSecureStorage _secureStorage = FlutterSecureStorage();
 
   static const String _databaseKeyName = 'voicemate_tdlib_database_key';
-
   static const String _getChatsExtra = 'voicemate_initial_chat_list';
 
   final StreamController<String> _statusController =
@@ -201,11 +201,19 @@ class TdlibService {
 
   final Map<int, TelegramChat> _chatCache = {};
   final Map<int, List<TelegramMessage>> _messagesByChat = {};
+
   final Map<String, int> _pendingHistoryRequests = {};
+
   final Map<String, Completer<List<TelegramMessage>>> _pendingUnreadRequests =
       {};
+
   final Map<String, int> _pendingUserRequests = {};
+
   final Map<String, Completer<TelegramMessage>> _pendingSendRequests = {};
+
+  // NEW: Tracks files currently being downloaded from Telegram.
+  final Map<String, Completer<String>> _pendingFileDownloads = {};
+
   final Map<int, String> _userNames = {};
   final Map<int, Completer<void>> _userNameWaiters = {};
 
@@ -237,6 +245,7 @@ class TdlibService {
   bool _started = false;
   bool _parametersSent = false;
   bool _chatLoadRequested = false;
+
   Completer<void>? _chatListLoadCompleter;
 
   void _setStatus(String status) {
@@ -273,9 +282,7 @@ class TdlibService {
     // TDLib plugin initialization happens in main.dart.
     _clientId = TdPlugin.instance.tdCreateClientId();
 
-    debugPrint(
-      'VOICEMATE TDLib: Login client ID = $_clientId',
-    );
+    debugPrint('VOICEMATE TDLib: Login client ID = $_clientId');
 
     _started = true;
 
@@ -284,9 +291,7 @@ class TdlibService {
       '{"@type":"getAuthorizationState"}',
     );
 
-    debugPrint(
-      'VOICEMATE TDLib: Requested authorization state.',
-    );
+    debugPrint('VOICEMATE TDLib: Requested authorization state.');
 
     _receiveTimer = Timer.periodic(
       const Duration(milliseconds: 100),
@@ -294,6 +299,19 @@ class TdlibService {
     );
 
     _setStatus('Waiting for Telegram authorization...');
+  }
+
+  Future<void> logOut() async {
+    if (!_started || _clientId == null) {
+      return;
+    }
+
+    _setStatus('Logging out of Telegram...');
+
+    TdPlugin.instance.tdSend(
+      _clientId!,
+      '{"@type":"logOut"}',
+    );
   }
 
   void _receiveUpdate() {
@@ -311,9 +329,20 @@ class TdlibService {
         final extra = json['@extra'];
 
         if (extra is String) {
+          // Handle failed text-message requests.
           final sendCompleter = _pendingSendRequests.remove(extra);
+
           if (sendCompleter != null && !sendCompleter.isCompleted) {
             sendCompleter.completeError(
+              StateError(message.toString()),
+            );
+          }
+
+          // NEW: Handle failed file-download requests.
+          final downloadCompleter = _pendingFileDownloads.remove(extra);
+
+          if (downloadCompleter != null && !downloadCompleter.isCompleted) {
+            downloadCompleter.completeError(
               StateError(message.toString()),
             );
           }
@@ -343,6 +372,11 @@ class TdlibService {
       // A successful sendMessage request returns a message object.
       if (type == 'message' && json['@extra'] is String) {
         _handleSendMessageResponse(json);
+      }
+
+      // NEW: Handle the file response returned by downloadFile.
+      if (type == 'file' && json['@extra'] is String) {
+        _handleDownloadedFileResponse(json);
       }
 
       if (type == 'user') {
@@ -389,14 +423,10 @@ class TdlibService {
       await _sendTdlibParameters();
     } else if (state is AuthorizationStateWaitPhoneNumber) {
       _setAuthStep(TdlibAuthStep.phoneNumber);
-      _setStatus(
-        'Please enter your Telegram phone number.',
-      );
+      _setStatus('Please enter your Telegram phone number.');
     } else if (state is AuthorizationStateWaitCode) {
       _setAuthStep(TdlibAuthStep.code);
-      _setStatus(
-        'Enter the Telegram verification code.',
-      );
+      _setStatus('Enter the Telegram verification code.');
     } else if (state is AuthorizationStateWaitPassword) {
       _setAuthStep(TdlibAuthStep.password);
 
@@ -418,22 +448,36 @@ class TdlibService {
       _setStatus('Telegram requires an email address.');
     } else if (state is AuthorizationStateWaitEmailCode) {
       _setAuthStep(TdlibAuthStep.emailCode);
-      _setStatus(
-        'Telegram requires an email verification code.',
-      );
+      _setStatus('Telegram requires an email verification code.');
     } else if (state is AuthorizationStateWaitRegistration) {
       _setAuthStep(TdlibAuthStep.registration);
       _setStatus('Telegram requires account registration.');
     } else if (state is AuthorizationStateWaitOtherDeviceConfirmation) {
-      _setAuthStep(
-        TdlibAuthStep.otherDeviceConfirmation,
-      );
-      _setStatus(
-        'Confirm Telegram login on your other device.',
-      );
+      _setAuthStep(TdlibAuthStep.otherDeviceConfirmation);
+      _setStatus('Confirm Telegram login on your other device.');
     } else if (state is AuthorizationStateClosed) {
       _setAuthStep(TdlibAuthStep.closed);
       _setStatus('Telegram connection closed.');
+
+      // Stop the old client's receive loop.
+      _receiveTimer?.cancel();
+      _receiveTimer = null;
+
+      // Allow start() to create a fresh TDLib client.
+      _clientId = null;
+      _started = false;
+      _parametersSent = false;
+      _chatLoadRequested = false;
+
+      // Clear cached Telegram data from the current session.
+      _chatCache.clear();
+      _chatOrder.clear();
+      _messagesByChat.clear();
+      _userNames.clear();
+
+      // Notify screens that the old session's data is no longer available.
+      _chatsController.add([]);
+      _messagesController.add([]);
     } else if (state is AuthorizationStateClosing) {
       _setStatus('Closing Telegram connection...');
     } else if (state is AuthorizationStateLoggingOut) {
@@ -455,7 +499,9 @@ class TdlibService {
     await databaseDirectory.create(recursive: true);
     await filesDirectory.create(recursive: true);
 
-    String? databaseKey = await _secureStorage.read(key: _databaseKeyName);
+    String? databaseKey = await _secureStorage.read(
+      key: _databaseKeyName,
+    );
 
     if (databaseKey == null) {
       final random = Random.secure();
@@ -511,12 +557,15 @@ class TdlibService {
     }
 
     final safeLimit = limit.clamp(1, 100);
+
     final extra =
         'voicemate_history_${chatId}_${DateTime.now().microsecondsSinceEpoch}';
+
     _pendingHistoryRequests[extra] = chatId;
 
     _messagesByChat[chatId] = [];
     _publishMessages(chatId);
+
     _setStatus('Loading conversation...');
 
     TdPlugin.instance.tdSend(
@@ -543,15 +592,18 @@ class TdlibService {
     int? replyToMessageId,
   }) async {
     final messageText = text.trim();
+
     if (messageText.isEmpty) {
       throw ArgumentError('Message text cannot be empty.');
     }
+
     if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
       throw StateError('Connect Telegram before sending a message.');
     }
 
     final extra =
         'voicemate_send_${chatId}_${DateTime.now().microsecondsSinceEpoch}';
+
     final completer = Completer<TelegramMessage>();
     _pendingSendRequests[extra] = completer;
 
@@ -586,12 +638,16 @@ class TdlibService {
 
     try {
       TdPlugin.instance.tdSend(_clientId!, jsonEncode(request));
+
       _setStatus('Sending Telegram message...');
+
       return await completer.future.timeout(
         const Duration(seconds: 30),
         onTimeout: () {
           _pendingSendRequests.remove(extra);
-          throw TimeoutException('Telegram did not confirm the message send.');
+          throw TimeoutException(
+            'Telegram did not confirm the message send.',
+          );
         },
       );
     } catch (_) {
@@ -600,22 +656,155 @@ class TdlibService {
     }
   }
 
+  /// Sends a recorded audio file as a Telegram voice note.
+  ///
+  /// The recording should be an OGG file encoded with Opus.
+  /// The caller must obtain explicit user confirmation before calling this.
+  ///
+  /// If [replyToMessageId] is provided, the voice note is sent as a reply.
+  Future<TelegramMessage> sendVoiceMessage({
+    required int chatId,
+    required String filePath,
+    required int durationSeconds,
+    int? replyToMessageId,
+  }) async {
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
+      throw StateError(
+        'Connect Telegram before sending a voice message.',
+      );
+    }
+
+    if (durationSeconds < 1) {
+      throw ArgumentError(
+        'Voice message must be at least one second long.',
+      );
+    }
+
+    final path = filePath.trim();
+
+    if (path.isEmpty) {
+      throw ArgumentError(
+        'Voice recording path cannot be empty.',
+      );
+    }
+
+    final recordingFile = io.File(path);
+
+    if (!await recordingFile.exists()) {
+      throw StateError(
+        'The recorded voice file could not be found.',
+      );
+    }
+
+    final fileSize = await recordingFile.length();
+
+    if (fileSize == 0) {
+      throw StateError(
+        'The recorded voice file is empty.',
+      );
+    }
+
+    final extra = 'voicemate_voice_send_${chatId}_'
+        '${DateTime.now().microsecondsSinceEpoch}';
+
+    final completer = Completer<TelegramMessage>();
+
+    _pendingSendRequests[extra] = completer;
+
+    final request = <String, dynamic>{
+      '@type': 'sendMessage',
+      'chat_id': chatId,
+      'topic_id': null,
+      'options': null,
+      'reply_markup': null,
+      'input_message_content': {
+        '@type': 'inputMessageVoiceNote',
+        'voice_note': {
+          '@type': 'inputFileLocal',
+          'path': path,
+        },
+        'duration': durationSeconds,
+        'waveform': '',
+        'caption': null,
+        'self_destruct_type': null,
+      },
+      '@extra': extra,
+    };
+
+    if (replyToMessageId != null && replyToMessageId > 0) {
+      request['reply_to'] = {
+        '@type': 'inputMessageReplyToMessage',
+        'message_id': replyToMessageId,
+        'quote': null,
+        'checklist_task_id': 0,
+      };
+    } else {
+      request['reply_to'] = null;
+    }
+
+    try {
+      _setStatus('Sending Telegram voice message...');
+
+      debugPrint(
+        'VOICEMATE: Sending voice note to chat $chatId.',
+      );
+
+      TdPlugin.instance.tdSend(
+        _clientId!,
+        jsonEncode(request),
+      );
+
+      final message = await completer.future.timeout(
+        const Duration(seconds: 90),
+        onTimeout: () {
+          _pendingSendRequests.remove(extra);
+
+          throw TimeoutException(
+            'Telegram did not confirm the voice message send.',
+          );
+        },
+      );
+
+      _setStatus('Telegram voice message sent.');
+
+      debugPrint(
+        'VOICEMATE: Voice message sent successfully. '
+        'Message ID: ${message.id}',
+      );
+
+      return message;
+    } catch (error) {
+      _pendingSendRequests.remove(extra);
+
+      debugPrint(
+        'VOICEMATE: Voice message sending failed: $error',
+      );
+
+      rethrow;
+    }
+  }
+
   void _handleSendMessageResponse(Map<String, dynamic> json) {
     final extra = json['@extra'];
+
     if (extra is! String) return;
 
     final completer = _pendingSendRequests.remove(extra);
+
     if (completer == null || completer.isCompleted) return;
 
     try {
       final message = TelegramMessage.fromMap(json);
+
       final messages = _messagesByChat[message.chatId];
+
       if (messages != null &&
           !messages.any((existing) => existing.id == message.id)) {
         messages.add(message);
         messages.sort((a, b) => a.date.compareTo(b.date));
         _publishMessages(message.chatId);
       }
+
       _setStatus('Telegram message sent.');
       completer.complete(message);
     } catch (error) {
@@ -625,10 +814,12 @@ class TdlibService {
 
   void _handleMessagesResponse(Map<String, dynamic> json) {
     final extra = json['@extra'];
+
     if (extra is! String) return;
 
     final chatId = _pendingHistoryRequests.remove(extra);
     final unreadCompleter = _pendingUnreadRequests.remove(extra);
+
     if (chatId == null) return;
 
     final rawMessages = json['messages'];
@@ -647,16 +838,19 @@ class TdlibService {
 
     if (unreadCompleter != null) {
       final chat = _chatCache[chatId];
+
       final lastReadId =
           (chat?.rawData['last_read_inbox_message_id'] as num?)?.toInt();
 
       final incoming = parsed.where((message) => !message.isOutgoing).toList();
+
       List<TelegramMessage> unread;
 
       if (lastReadId != null && lastReadId > 0) {
         unread = incoming.where((message) => message.id > lastReadId).toList();
       } else {
         final count = chat?.unreadCount ?? 0;
+
         unread = count <= 0
             ? <TelegramMessage>[]
             : incoming.length <= count
@@ -672,9 +866,374 @@ class TdlibService {
     _publishMessages(chatId);
 
     _setStatus('Loaded ${parsed.length} messages.');
+
     debugPrint(
       'VOICEMATE: Loaded ${parsed.length} messages for chat $chatId.',
     );
+  }
+
+  /// Downloads the original photo attached to a Telegram message.
+  Future<String> downloadPhoto(TelegramMessage message) async {
+    if (message.contentType != 'messagePhoto') {
+      throw ArgumentError('The selected message is not a photo.');
+    }
+
+    final content = message.rawData['content'];
+    if (content is! Map) {
+      throw StateError('Photo content is missing.');
+    }
+
+    final photo = content['photo'];
+    if (photo is! Map) {
+      throw StateError('Telegram photo information is missing.');
+    }
+
+    final sizes = photo['sizes'];
+    if (sizes is! List || sizes.isEmpty) {
+      throw StateError('No photo sizes are available.');
+    }
+
+    // Choose the largest available original-quality photo.
+    final validSizes = sizes.whereType<Map>().toList();
+
+    if (validSizes.isEmpty) {
+      throw StateError('No downloadable photo size was found.');
+    }
+
+    validSizes.sort((a, b) {
+      final aWidth = (a['width'] as num?)?.toInt() ?? 0;
+      final aHeight = (a['height'] as num?)?.toInt() ?? 0;
+      final bWidth = (b['width'] as num?)?.toInt() ?? 0;
+      final bHeight = (b['height'] as num?)?.toInt() ?? 0;
+
+      return (bWidth * bHeight).compareTo(aWidth * aHeight);
+    });
+
+    final file = validSizes.first['photo'];
+
+    if (file is! Map) {
+      throw StateError('The Telegram photo file is missing.');
+    }
+
+    return _downloadTelegramFile(
+      message: message,
+      file: file,
+      mediaName: 'photo',
+    );
+  }
+
+  /// Downloads the animated GIF attached to a Telegram message.
+  Future<String> downloadAnimation(TelegramMessage message) async {
+    if (message.contentType != 'messageAnimation') {
+      throw ArgumentError('The selected message is not an animation.');
+    }
+
+    final content = message.rawData['content'];
+    if (content is! Map) {
+      throw StateError('GIF content is missing.');
+    }
+
+    final animation = content['animation'];
+    if (animation is! Map) {
+      throw StateError('Telegram animation information is missing.');
+    }
+
+    final file = animation['animation'];
+
+    if (file is! Map) {
+      throw StateError('The Telegram GIF file is missing.');
+    }
+
+    return _downloadTelegramFile(
+      message: message,
+      file: file,
+      mediaName: 'gif',
+    );
+  }
+
+  /// Downloads a Telegram sticker, if the message contains one.
+  Future<String> downloadSticker(TelegramMessage message) async {
+    if (message.contentType != 'messageSticker') {
+      throw ArgumentError('The selected message is not a sticker.');
+    }
+
+    final content = message.rawData['content'];
+    if (content is! Map) {
+      throw StateError('Sticker content is missing.');
+    }
+
+    final sticker = content['sticker'];
+    if (sticker is! Map) {
+      throw StateError('Telegram sticker information is missing.');
+    }
+
+    final file = sticker['sticker'];
+
+    if (file is! Map) {
+      throw StateError('The Telegram sticker file is missing.');
+    }
+
+    return _downloadTelegramFile(
+      message: message,
+      file: file,
+      mediaName: 'sticker',
+    );
+  }
+
+  /// Shared Telegram file downloader for photos, GIFs and stickers.
+  Future<String> _downloadTelegramFile({
+    required TelegramMessage message,
+    required Map file,
+    required String mediaName,
+  }) async {
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
+      throw StateError('Connect Telegram before downloading media.');
+    }
+
+    final local = file['local'];
+
+    if (local is Map && local['is_downloading_completed'] == true) {
+      final existingPath = local['path'];
+
+      if (existingPath is String && existingPath.isNotEmpty) {
+        final existingFile = io.File(existingPath);
+
+        if (await existingFile.exists()) {
+          return existingPath;
+        }
+      }
+    }
+
+    final fileId = (file['id'] as num?)?.toInt();
+
+    if (fileId == null || fileId <= 0) {
+      throw StateError('Telegram $mediaName file ID is invalid.');
+    }
+
+    final extra = 'voicemate_${mediaName}_download_'
+        '${message.chatId}_${message.id}_'
+        '${DateTime.now().microsecondsSinceEpoch}';
+
+    final completer = Completer<String>();
+    _pendingFileDownloads[extra] = completer;
+
+    try {
+      _setStatus('Downloading Telegram $mediaName...');
+
+      TdPlugin.instance.tdSend(
+        _clientId!,
+        jsonEncode({
+          '@type': 'downloadFile',
+          'file_id': fileId,
+          'priority': 16,
+          'offset': 0,
+          'limit': 0,
+          'synchronous': true,
+          '@extra': extra,
+        }),
+      );
+
+      final path = await completer.future.timeout(
+        const Duration(seconds: 90),
+        onTimeout: () {
+          _pendingFileDownloads.remove(extra);
+          throw TimeoutException(
+            'Telegram $mediaName download took too long.',
+          );
+        },
+      );
+
+      final downloadedFile = io.File(path);
+
+      if (!await downloadedFile.exists()) {
+        throw StateError(
+          'Telegram $mediaName was downloaded but its file is missing.',
+        );
+      }
+
+      _setStatus('Telegram $mediaName downloaded.');
+      return path;
+    } catch (error) {
+      _pendingFileDownloads.remove(extra);
+      debugPrint('VOICEMATE: $mediaName download failed: $error');
+      rethrow;
+    }
+  }
+
+  /// Downloads a received Telegram voice note and returns its local file path.
+  ///
+  /// The returned path can be passed to audioplayers:
+  ///
+  /// AudioPlayer().play(DeviceFileSource(path));
+  ///
+  /// This method does not play the audio itself.
+  Future<String> downloadVoiceMessage(TelegramMessage message) async {
+    if (message.contentType != 'messageVoiceNote') {
+      throw ArgumentError(
+        'The selected Telegram message is not a voice note.',
+      );
+    }
+
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
+      throw StateError(
+        'Connect Telegram before downloading a voice message.',
+      );
+    }
+
+    // Extract the voice file from:
+    // message.content.voice_note.voice
+    final content = message.rawData['content'];
+
+    if (content is! Map) {
+      throw StateError('Voice-message content is missing.');
+    }
+
+    final voiceNote = content['voice_note'];
+
+    if (voiceNote is! Map) {
+      throw StateError('Telegram voice-note information is missing.');
+    }
+
+    final voice = voiceNote['voice'];
+
+    if (voice is! Map) {
+      throw StateError('Telegram voice file information is missing.');
+    }
+
+    // Check whether TDLib has already downloaded this file.
+    final local = voice['local'];
+
+    if (local is Map) {
+      final isCompleted = local['is_downloading_completed'] == true;
+
+      final existingPath = local['path'];
+
+      if (isCompleted && existingPath is String && existingPath.isNotEmpty) {
+        final existingFile = io.File(existingPath);
+
+        if (await existingFile.exists()) {
+          debugPrint(
+            'VOICEMATE: Voice message already downloaded: $existingPath',
+          );
+
+          return existingPath;
+        }
+      }
+    }
+
+    final fileId = (voice['id'] as num?)?.toInt();
+
+    if (fileId == null || fileId <= 0) {
+      throw StateError('Telegram voice file ID is invalid.');
+    }
+
+    final extra = 'voicemate_voice_download_${message.chatId}_'
+        '${message.id}_${DateTime.now().microsecondsSinceEpoch}';
+
+    final completer = Completer<String>();
+
+    _pendingFileDownloads[extra] = completer;
+
+    final request = <String, dynamic>{
+      '@type': 'downloadFile',
+      'file_id': fileId,
+      'priority': 16,
+      'offset': 0,
+      'limit': 0,
+      'synchronous': true,
+      '@extra': extra,
+    };
+
+    try {
+      _setStatus('Downloading Telegram voice message...');
+
+      debugPrint(
+        'VOICEMATE: Downloading voice file $fileId '
+        'for message ${message.id}.',
+      );
+
+      TdPlugin.instance.tdSend(
+        _clientId!,
+        jsonEncode(request),
+      );
+
+      final downloadedPath = await completer.future.timeout(
+        const Duration(seconds: 90),
+        onTimeout: () {
+          _pendingFileDownloads.remove(extra);
+
+          throw TimeoutException(
+            'Downloading the Telegram voice message took too long.',
+          );
+        },
+      );
+
+      final downloadedFile = io.File(downloadedPath);
+
+      if (!await downloadedFile.exists()) {
+        throw StateError(
+          'Telegram reported a downloaded file, but it was not found.',
+        );
+      }
+
+      _setStatus('Telegram voice message downloaded.');
+
+      debugPrint(
+        'VOICEMATE: Voice message downloaded to $downloadedPath',
+      );
+
+      return downloadedPath;
+    } catch (error) {
+      _pendingFileDownloads.remove(extra);
+
+      debugPrint(
+        'VOICEMATE: Voice download failed: $error',
+      );
+
+      rethrow;
+    }
+  }
+
+  /// Completes the matching download request when TDLib returns a File.
+  void _handleDownloadedFileResponse(
+    Map<String, dynamic> json,
+  ) {
+    final extra = json['@extra'];
+
+    if (extra is! String) return;
+
+    final completer = _pendingFileDownloads.remove(extra);
+
+    if (completer == null || completer.isCompleted) return;
+
+    try {
+      final local = json['local'];
+
+      if (local is! Map) {
+        throw StateError(
+          'Telegram did not return local file information.',
+        );
+      }
+
+      final path = local['path'];
+      final completed = local['is_downloading_completed'] == true;
+
+      if (path is! String || path.isEmpty) {
+        throw StateError(
+          'Telegram did not return local file information.',
+        );
+      }
+
+      if (!completed) {
+        throw StateError(
+          'Telegram file download is not complete.',
+        );
+      }
+
+      completer.complete(path);
+    } catch (error) {
+      completer.completeError(error);
+    }
   }
 
   /// Marks the supplied messages as read after VoiceMate has finished
@@ -684,7 +1243,9 @@ class TdlibService {
     required List<int> messageIds,
   }) {
     if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) return;
+
     final ids = messageIds.where((id) => id > 0).toSet().toList();
+
     if (ids.isEmpty) return;
 
     TdPlugin.instance.tdSend(
@@ -701,14 +1262,18 @@ class TdlibService {
     // Update the local unread badge immediately; TDLib will later publish the
     // authoritative updateChatReadInbox value from Telegram.
     final existing = _chatCache[chatId];
+
     if (existing != null) {
       final updatedUnread = max(0, existing.unreadCount - ids.length);
+
       final updatedRaw = Map<String, dynamic>.from(existing.rawData)
         ..['unread_count'] = updatedUnread;
+
       _chatCache[chatId] = existing.copyWith(
         unreadCount: updatedUnread,
         rawData: updatedRaw,
       );
+
       _publishChats();
     }
   }
@@ -726,6 +1291,7 @@ class TdlibService {
 
     final unreadChats =
         _orderedChats().where((chat) => chat.unreadCount > 0).toList();
+
     if (unreadChats.isEmpty) return <TelegramMessage>[];
 
     final requests = <Future<List<TelegramMessage>>>[];
@@ -733,7 +1299,9 @@ class TdlibService {
     for (final chat in unreadChats) {
       final extra =
           'voicemate_unread_${chat.id}_${DateTime.now().microsecondsSinceEpoch}';
+
       final completer = Completer<List<TelegramMessage>>();
+
       _pendingHistoryRequests[extra] = chat.id;
       _pendingUnreadRequests[extra] = completer;
 
@@ -750,17 +1318,21 @@ class TdlibService {
         }),
       );
 
-      requests.add(completer.future.timeout(
-        const Duration(seconds: 20),
-        onTimeout: () {
-          _pendingUnreadRequests.remove(extra);
-          _pendingHistoryRequests.remove(extra);
-          return <TelegramMessage>[];
-        },
-      ));
+      requests.add(
+        completer.future.timeout(
+          const Duration(seconds: 20),
+          onTimeout: () {
+            _pendingUnreadRequests.remove(extra);
+            _pendingHistoryRequests.remove(extra);
+
+            return <TelegramMessage>[];
+          },
+        ),
+      );
     }
 
     final batches = await Future.wait(requests);
+
     final messages = batches.expand((batch) => batch).toList()
       ..sort((a, b) {
         final byDate = a.date.compareTo(b.date);
@@ -768,6 +1340,7 @@ class TdlibService {
       });
 
     await _resolveUnreadSenderNames(messages);
+
     return messages;
   }
 
@@ -775,21 +1348,30 @@ class TdlibService {
     List<TelegramMessage> messages,
   ) async {
     final userIds = <int>{};
+
     for (final message in messages) {
       final sender = message.rawData['sender_id'];
+
       if (sender is Map && sender['@type'] == 'messageSenderUser') {
         final id = (sender['user_id'] as num?)?.toInt();
-        if (id != null && !_userNames.containsKey(id)) userIds.add(id);
+
+        if (id != null && !_userNames.containsKey(id)) {
+          userIds.add(id);
+        }
       }
     }
 
     final waits = <Future<void>>[];
+
     for (final userId in userIds) {
       final extra =
           'voicemate_user_${userId}_${DateTime.now().microsecondsSinceEpoch}';
+
       final completer = Completer<void>();
+
       _pendingUserRequests[extra] = userId;
       _userNameWaiters[userId] = completer;
+
       TdPlugin.instance.tdSend(
         _clientId!,
         jsonEncode({
@@ -798,71 +1380,108 @@ class TdlibService {
           '@extra': extra,
         }),
       );
-      waits.add(completer.future.timeout(
-        const Duration(seconds: 5),
-        onTimeout: () {
-          _userNameWaiters.remove(userId);
-        },
-      ));
+
+      waits.add(
+        completer.future.timeout(
+          const Duration(seconds: 5),
+          onTimeout: () {
+            _userNameWaiters.remove(userId);
+          },
+        ),
+      );
     }
-    if (waits.isNotEmpty) await Future.wait(waits);
+
+    if (waits.isNotEmpty) {
+      await Future.wait(waits);
+    }
 
     for (var i = 0; i < messages.length; i++) {
       final message = messages[i];
       final sender = message.rawData['sender_id'];
+
       String name = message.senderName;
+
       if (sender is Map && sender['@type'] == 'messageSenderUser') {
         final id = (sender['user_id'] as num?)?.toInt();
-        if (id != null) name = _userNames[id] ?? name;
+
+        if (id != null) {
+          name = _userNames[id] ?? name;
+        }
       } else if (sender is Map && sender['@type'] == 'messageSenderChat') {
         final id = (sender['chat_id'] as num?)?.toInt();
-        if (id != null) name = _chatCache[id]?.title ?? name;
+
+        if (id != null) {
+          name = _chatCache[id]?.title ?? name;
+        }
       }
+
       if (name.isEmpty) {
         name = _chatCache[message.chatId]?.title ?? 'Unknown sender';
       }
+
       messages[i] = message.copyWith(senderName: name);
     }
   }
 
   void _handleUserResponse(Map<String, dynamic> json) {
     final extra = json['@extra'];
+
     if (extra is! String) return;
+
     final userId = _pendingUserRequests.remove(extra);
+
     if (userId == null) return;
+
     _storeUserName(userId, json);
   }
 
   void _handleUserUpdate(Map<String, dynamic> json) {
     final user = json['user'];
+
     if (user is! Map<String, dynamic>) return;
+
     final userId = (user['id'] as num?)?.toInt();
-    if (userId != null) _storeUserName(userId, user);
+
+    if (userId != null) {
+      _storeUserName(userId, user);
+    }
   }
 
   void _storeUserName(int userId, Map<String, dynamic> user) {
     final first = (user['first_name'] as String? ?? '').trim();
     final last = (user['last_name'] as String? ?? '').trim();
+
     final name = '$first $last'.trim();
-    if (name.isNotEmpty) _userNames[userId] = name;
+
+    if (name.isNotEmpty) {
+      _userNames[userId] = name;
+    }
+
     final waiter = _userNameWaiters.remove(userId);
-    if (waiter != null && !waiter.isCompleted) waiter.complete();
+
+    if (waiter != null && !waiter.isCompleted) {
+      waiter.complete();
+    }
   }
 
   void _handleNewMessage(Map<String, dynamic> json) {
     final rawMessage = json['message'];
+
     if (rawMessage is! Map<String, dynamic>) return;
 
     final message = TelegramMessage.fromMap(rawMessage);
+
     if (message.chatId == 0) return;
 
     final messages = _messagesByChat[message.chatId];
+
     if (messages == null) return;
 
     if (messages.any((item) => item.id == message.id)) return;
 
     messages.add(message);
     messages.sort((a, b) => a.date.compareTo(b.date));
+
     _publishMessages(message.chatId);
   }
 
@@ -881,29 +1500,32 @@ class TdlibService {
   /// Chat objects arrive through updateNewChat updates.
   Future<void> refreshChats() async {
     if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
-      _setStatus(
-        'Connect Telegram before loading conversations.',
-      );
+      _setStatus('Connect Telegram before loading conversations.');
       return;
     }
 
     _setStatus('Loading your Telegram conversations...');
 
     final existing = _chatListLoadCompleter;
+
     if (existing != null && !existing.isCompleted) {
       await existing.future.timeout(
         const Duration(seconds: 15),
         onTimeout: () {},
       );
+
       if (!existing.isCompleted &&
           identical(_chatListLoadCompleter, existing)) {
         _chatListLoadCompleter = null;
       }
+
       return;
     }
 
     final completer = Completer<void>();
+
     _chatListLoadCompleter = completer;
+
     final request = {
       '@type': 'getChats',
       'chat_list': {
@@ -922,6 +1544,7 @@ class TdlibService {
       const Duration(seconds: 15),
       onTimeout: () {},
     );
+
     if (!completer.isCompleted &&
         identical(_chatListLoadCompleter, completer)) {
       _chatListLoadCompleter = null;
@@ -938,7 +1561,9 @@ class TdlibService {
     }
 
     _publishChats();
+
     final completer = _chatListLoadCompleter;
+
     if (completer != null && !completer.isCompleted) {
       completer.complete();
     }
@@ -994,7 +1619,9 @@ class TdlibService {
         final existing = _chatCache[id];
 
         if (existing != null) {
-          final updatedRaw = Map<String, dynamic>.from(existing.rawData);
+          final updatedRaw = Map<String, dynamic>.from(
+            existing.rawData,
+          );
 
           updatedRaw['last_message'] = message;
 
@@ -1016,22 +1643,31 @@ class TdlibService {
       }
     } else if (type == 'updateChatReadInbox') {
       final id = (json['chat_id'] as num?)?.toInt();
+
       if (id != null) {
         final existing = _chatCache[id];
+
         if (existing != null) {
-          final updatedRaw = Map<String, dynamic>.from(existing.rawData);
+          final updatedRaw = Map<String, dynamic>.from(
+            existing.rawData,
+          );
+
           final lastReadId = json['last_read_inbox_message_id'];
           final unreadCount = json['unread_count'];
+
           if (lastReadId != null) {
             updatedRaw['last_read_inbox_message_id'] = lastReadId;
           }
+
           if (unreadCount != null) {
             updatedRaw['unread_count'] = unreadCount;
           }
+
           _chatCache[id] = existing.copyWith(
             unreadCount: (unreadCount as num?)?.toInt() ?? existing.unreadCount,
             rawData: updatedRaw,
           );
+
           _publishChats();
         }
       }
@@ -1085,9 +1721,7 @@ class TdlibService {
     final value = phoneNumber.trim();
 
     if (value.isEmpty) {
-      throw ArgumentError(
-        'Phone number cannot be empty.',
-      );
+      throw ArgumentError('Phone number cannot be empty.');
     }
 
     TdPlugin.instance.tdSend(
@@ -1104,9 +1738,7 @@ class TdlibService {
     final value = code.trim();
 
     if (value.isEmpty) {
-      throw ArgumentError(
-        'Verification code cannot be empty.',
-      );
+      throw ArgumentError('Verification code cannot be empty.');
     }
 
     TdPlugin.instance.tdSend(
@@ -1116,16 +1748,12 @@ class TdlibService {
       ).toString(),
     );
 
-    _setStatus(
-      'Checking Telegram verification code...',
-    );
+    _setStatus('Checking Telegram verification code...');
   }
 
   void submitPassword(String password) {
     if (password.trim().isEmpty) {
-      throw ArgumentError(
-        'Password cannot be empty.',
-      );
+      throw ArgumentError('Password cannot be empty.');
     }
 
     TdPlugin.instance.tdSend(
@@ -1135,34 +1763,55 @@ class TdlibService {
       ).toString(),
     );
 
-    _setStatus(
-      'Checking two-step verification password...',
-    );
+    _setStatus('Checking two-step verification password...');
   }
 
   void dispose() {
     _receiveTimer?.cancel();
     _receiveTimer = null;
 
+    // Complete pending requests before closing the service streams.
+    for (final completer in _pendingUnreadRequests.values) {
+      if (!completer.isCompleted) {
+        completer.complete(<TelegramMessage>[]);
+      }
+    }
+
+    for (final completer in _userNameWaiters.values) {
+      if (!completer.isCompleted) {
+        completer.complete();
+      }
+    }
+
+    for (final completer in _pendingSendRequests.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('Telegram service was closed.'),
+        );
+      }
+    }
+
+    // NEW: Stop waiting for any pending voice-file downloads.
+    for (final completer in _pendingFileDownloads.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('Telegram service was closed during file download.'),
+        );
+      }
+    }
+
+    _pendingUnreadRequests.clear();
+    _pendingUserRequests.clear();
+    _userNameWaiters.clear();
+    _pendingSendRequests.clear();
+    _pendingFileDownloads.clear();
+    _pendingHistoryRequests.clear();
+
     _statusController.close();
     _authStepController.close();
     _chatsController.close();
     _messagesController.close();
 
-    for (final completer in _pendingUnreadRequests.values) {
-      if (!completer.isCompleted) completer.complete(<TelegramMessage>[]);
-    }
-    for (final completer in _userNameWaiters.values) {
-      if (!completer.isCompleted) completer.complete();
-    }
-    _pendingUnreadRequests.clear();
-    _userNameWaiters.clear();
-    for (final completer in _pendingSendRequests.values) {
-      if (!completer.isCompleted) {
-        completer.completeError(StateError('Telegram service was closed.'));
-      }
-    }
-    _pendingSendRequests.clear();
     _started = false;
   }
 }

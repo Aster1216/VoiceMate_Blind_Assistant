@@ -16,14 +16,11 @@ class TelegramLoginScreen extends StatefulWidget {
   final TdlibService service;
 
   @override
-  State<TelegramLoginScreen> createState() =>
-      _TelegramLoginScreenState();
+  State<TelegramLoginScreen> createState() => _TelegramLoginScreenState();
 }
 
-class _TelegramLoginScreenState
-    extends State<TelegramLoginScreen> {
-  final TextEditingController _inputController =
-      TextEditingController();
+class _TelegramLoginScreenState extends State<TelegramLoginScreen> {
+  final TextEditingController _inputController = TextEditingController();
 
   late TdlibAuthStep _authStep;
   late String _status;
@@ -42,8 +39,7 @@ class _TelegramLoginScreenState
     _authStep = widget.service.currentAuthStep;
     _status = widget.service.currentStatus;
 
-    _authSubscription =
-        widget.service.authStepStream.listen((step) {
+    _authSubscription = widget.service.authStepStream.listen((step) {
       if (!mounted) return;
 
       setState(() {
@@ -53,8 +49,7 @@ class _TelegramLoginScreenState
       });
     });
 
-    _statusSubscription =
-        widget.service.statusStream.listen((status) {
+    _statusSubscription = widget.service.statusStream.listen((status) {
       if (!mounted) return;
 
       setState(() {
@@ -81,78 +76,50 @@ class _TelegramLoginScreenState
   String get _title {
     switch (_authStep) {
       case TdlibAuthStep.phoneNumber:
-        return _am
-            ? 'የስልክ ቁጥርዎን ያስገቡ'
-            : 'Enter your phone number';
+        return _am ? 'የስልክ ቁጥርዎን ያስገቡ' : 'Enter your phone number';
 
       case TdlibAuthStep.code:
-        return _am
-            ? 'የማረጋገጫ ኮድ ያስገቡ'
-            : 'Enter verification code';
+        return _am ? 'የማረጋገጫ ኮድ ያስገቡ' : 'Enter verification code';
 
       case TdlibAuthStep.password:
-        return _am
-            ? 'የሁለት-ደረጃ ይለፍ ቃል'
-            : 'Two-step verification password';
+        return _am ? 'የሁለት-ደረጃ ይለፍ ቃል' : 'Two-step verification password';
 
       case TdlibAuthStep.ready:
-        return _am
-            ? 'ቴሌግራም ተገናኝቷል!'
-            : 'Telegram connected!';
+        return _am ? 'ቴሌግራም ተገናኝቷል!' : 'Telegram connected!';
 
       case TdlibAuthStep.emailAddress:
-        return _am
-            ? 'ኢሜይል ያስፈልጋል'
-            : 'Email address required';
+        return _am ? 'ኢሜይል ያስፈልጋል' : 'Email address required';
 
       case TdlibAuthStep.emailCode:
-        return _am
-            ? 'የኢሜይል ኮድ ያስፈልጋል'
-            : 'Email code required';
+        return _am ? 'የኢሜይል ኮድ ያስፈልጋል' : 'Email code required';
 
       case TdlibAuthStep.registration:
-        return _am
-            ? 'ምዝገባ ያስፈልጋል'
-            : 'Registration required';
+        return _am ? 'ምዝገባ ያስፈልጋል' : 'Registration required';
 
       case TdlibAuthStep.otherDeviceConfirmation:
-        return _am
-            ? 'በሌላ መሣሪያ ያረጋግጡ'
-            : 'Confirm on another device';
+        return _am ? 'በሌላ መሣሪያ ያረጋግጡ' : 'Confirm on another device';
 
       case TdlibAuthStep.closed:
-        return _am
-            ? 'ግንኙነቱ ተዘግቷል'
-            : 'Connection closed';
+        return _am ? 'ግንኙነቱ ተዘግቷል' : 'Connection closed';
 
       case TdlibAuthStep.error:
-        return _am
-            ? 'የግንኙነት ስህተት'
-            : 'Connection error';
+        return _am ? 'የግንኙነት ስህተት' : 'Connection error';
 
       case TdlibAuthStep.initializing:
-        return _am
-            ? 'ቴሌግራምን በማዘጋጀት ላይ...'
-            : 'Initializing Telegram...';
+        return _am ? 'ቴሌግራምን በማዘጋጀት ላይ...' : 'Initializing Telegram...';
     }
   }
 
   String get _inputLabel {
     switch (_authStep) {
       case TdlibAuthStep.phoneNumber:
-        return _am
-            ? 'ስልክ ቁጥር (+251...)'
-            : 'Phone number (+251...)';
+        return _am ? 'ስልክ ቁጥር (+251...)' : 'Phone number (+251...)';
 
       case TdlibAuthStep.code:
-        return _am
-            ? 'የማረጋገጫ ኮድ'
-            : 'Verification code';
+        return _am ? 'የማረጋገጫ ኮድ' : 'Verification code';
 
       case TdlibAuthStep.password:
-        return _am
-            ? 'የቴሌግራም ይለፍ ቃል'
-            : 'Telegram password';
+        return _am ? 'የቴሌግራም ይለፍ ቃል' : 'Telegram password';
 
       default:
         return '';
@@ -166,9 +133,7 @@ class _TelegramLoginScreenState
 
     if (value.isEmpty) {
       setState(() {
-        _status = _am
-            ? 'እባክዎ መረጃ ያስገቡ።'
-            : 'Please enter a value.';
+        _status = _am ? 'እባክዎ መረጃ ያስገቡ።' : 'Please enter a value.';
       });
       return;
     }
@@ -264,14 +229,12 @@ class _TelegramLoginScreenState
                     TextField(
                       controller: _inputController,
                       autofocus: true,
-                      obscureText:
-                          _authStep == TdlibAuthStep.password,
-                      keyboardType:
-                          _authStep == TdlibAuthStep.phoneNumber
-                              ? TextInputType.phone
-                              : _authStep == TdlibAuthStep.code
-                                  ? TextInputType.number
-                                  : TextInputType.visiblePassword,
+                      obscureText: _authStep == TdlibAuthStep.password,
+                      keyboardType: _authStep == TdlibAuthStep.phoneNumber
+                          ? TextInputType.phone
+                          : _authStep == TdlibAuthStep.code
+                              ? TextInputType.number
+                              : TextInputType.visiblePassword,
                       decoration: InputDecoration(
                         labelText: _inputLabel,
                         border: const OutlineInputBorder(),
@@ -290,8 +253,7 @@ class _TelegramLoginScreenState
                       width: double.infinity,
                       height: 52,
                       child: FilledButton(
-                        onPressed:
-                            _isSubmitting ? null : _submit,
+                        onPressed: _isSubmitting ? null : _submit,
                         child: _isSubmitting
                             ? const SizedBox(
                                 width: 22,
@@ -312,8 +274,7 @@ class _TelegramLoginScreenState
                       label: Text(_am ? 'ጨርስ' : 'Done'),
                     ),
 
-                  if (_authStep ==
-                      TdlibAuthStep.otherDeviceConfirmation)
+                  if (_authStep == TdlibAuthStep.otherDeviceConfirmation)
                     Text(
                       _am
                           ? 'በቴሌግራም የተገናኘበትን ሌላ መሣሪያ ይክፈቱና ግንኙነቱን ያረጋግጡ።'

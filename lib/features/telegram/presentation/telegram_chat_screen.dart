@@ -1,10 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:audioplayers/audioplayers.dart';
 import 'package:flutter/material.dart';
+import 'package:google_mlkit_text_recognition/google_mlkit_text_recognition.dart';
+import 'package:tesseract_ocr/tesseract_ocr.dart';
+import 'package:tesseract_ocr/ocr_engine_config.dart';
 import 'package:flutter_tts/flutter_tts.dart';
 import 'package:http/http.dart' as http;
+import 'package:path_provider/path_provider.dart';
+import 'package:record/record.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 import '../../../core/localization/app_language.dart';
@@ -50,6 +56,17 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   final SpeechToText _speech = SpeechToText();
   final AmharicSpeechApi _amharicSpeechApi = AmharicSpeechApi();
   final TextEditingController _messageController = TextEditingController();
+  final AudioRecorder _voiceRecorder = AudioRecorder();
+  final Stopwatch _voiceRecordingClock = Stopwatch();
+
+  final TextRecognizer _textRecognizer =
+      TextRecognizer(script: TextRecognitionScript.latin);
+
+  final Map<int, Future<String?>> _mediaLoadFutures = <int, Future<String?>>{};
+
+  final Map<int, String> _ocrTextByMessageId = <int, String>{};
+
+  final Map<int, String> _mediaErrors = <int, String>{};
 
   List<LocaleName> _availableLocales = [];
   bool _speechAvailable = false;
@@ -68,6 +85,12 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
   bool _isLoading = true;
   bool _isSpeaking = false;
+  bool _hasAnnouncedVoiceCommands = false;
+  bool _isAnnouncingVoiceCommands = false;
+  bool _isPlayingVoiceMessage = false;
+  bool _isVoicePaused = false;
+  int? _downloadingVoiceMessageId;
+  int? _playingVoiceMessageId;
   bool _stopRequested = false;
   bool _englishTtsConfigured = false;
   bool _autoReadStarted = false;
@@ -78,6 +101,16 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   TelegramMessage? _replyToMessage;
   int _notificationIndex = 0;
   bool _awaitingNotificationReplyChoice = false;
+  bool _awaitingNotificationVoicePlaybackChoice = false;
+  TelegramMessage? _pendingIncomingVoiceMessage;
+  bool _awaitingIncomingVoiceReply = false;
+  Timer? _incomingVoiceReplyTimer;
+  bool _isRecordingVoice = false;
+  bool _voiceHoldStarted = false;
+  bool _isSendingVoiceMessage = false;
+  String? _pendingVoicePath;
+  int _pendingVoiceDurationSeconds = 0;
+  final Set<int> _knownMessageIds = <int>{};
 
   String? _speechError;
 
@@ -97,6 +130,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     super.initState();
 
     _messages = widget.service.messagesForChat(widget.chat.id);
+    _knownMessageIds.addAll(_messages.map((message) => message.id));
     if (widget.startComposingMessage) {
       _isComposingVoiceMessage = true;
       _voiceStatus = _am
@@ -113,10 +147,28 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           .where((message) => message.chatId == widget.chat.id)
           .toList();
 
+      final newlyReceivedVoiceNotes = chatMessages.where((message) {
+        final isNew = !_knownMessageIds.contains(message.id);
+        _knownMessageIds.add(message.id);
+        return isNew &&
+            !message.isOutgoing &&
+            message.contentType == 'messageVoiceNote';
+      }).toList();
+
       setState(() {
         _messages = chatMessages;
         _isLoading = false;
       });
+
+      // Never download or play a received voice note automatically. Only
+      // announce its arrival and tell the user how to play it on request.
+      if (newlyReceivedVoiceNotes.isNotEmpty && !widget.notificationMode) {
+        final latestVoice = newlyReceivedVoiceNotes.last;
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (!mounted) return;
+          unawaited(_announceReceivedVoiceMessage(latestVoice));
+        });
+      }
 
       if (widget.autoReadOnOpen &&
           !_autoReadStarted &&
@@ -253,6 +305,8 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     final baseUrl = _amharicApiUrl.replaceFirst(RegExp(r'/$'), '');
     final uri = Uri.parse('$baseUrl/synthesize');
 
+    debugPrint('VOICEMATE: Sending Amharic text to TTS: $text');
+
     final response = await http
         .post(
           uri,
@@ -263,6 +317,11 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           body: utf8.encode(jsonEncode({'text': text})),
         )
         .timeout(const Duration(seconds: 60));
+
+    debugPrint(
+      'VOICEMATE: TTS response: ${response.statusCode}, '
+      'audio bytes: ${response.bodyBytes.length}',
+    );
 
     if (response.statusCode != 200) {
       String details;
@@ -308,6 +367,11 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   Future<void> _speakAutomatically(String text) async {
     final segments = _splitMessageByLanguage(text);
 
+    debugPrint(
+      'VOICEMATE: Speech segments: '
+      '${segments.map((s) => '${s.key ? 'AMHARIC' : 'ENGLISH'}: ${s.value}').join(' | ')}',
+    );
+
     for (final segment in segments) {
       if (_stopRequested || !mounted) return;
 
@@ -320,6 +384,607 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     }
   }
 
+  Future<void> _playVoiceMessage(TelegramMessage message) async {
+    if (message.contentType != 'messageVoiceNote') return;
+
+    if (_playingVoiceMessageId == message.id && _isPlayingVoiceMessage) {
+      await _audioPlayer.pause();
+      if (mounted) {
+        setState(() {
+          _isPlayingVoiceMessage = false;
+          _isVoicePaused = true;
+        });
+      }
+      return;
+    }
+
+    if (_playingVoiceMessageId == message.id && _isVoicePaused) {
+      await _audioPlayer.resume();
+      if (mounted) {
+        setState(() {
+          _isPlayingVoiceMessage = true;
+          _isVoicePaused = false;
+        });
+      }
+      return;
+    }
+
+    if (mounted) {
+      setState(() {
+        _downloadingVoiceMessageId = message.id;
+        _speechError = null;
+      });
+    }
+
+    try {
+      await _audioPlayer.stop();
+      final path = await widget.service.downloadVoiceMessage(message);
+      if (!mounted) return;
+
+      setState(() {
+        _downloadingVoiceMessageId = null;
+        _playingVoiceMessageId = message.id;
+        _isPlayingVoiceMessage = true;
+        _isVoicePaused = false;
+      });
+
+      final playbackEnded = _audioPlayer.onPlayerStateChanged.firstWhere(
+        (state) =>
+            state == PlayerState.completed || state == PlayerState.stopped,
+      );
+      await _audioPlayer.play(DeviceFileSource(path));
+      await playbackEnded;
+    } catch (error) {
+      if (mounted) {
+        final messageText = error.toString().replaceFirst('Bad state: ', '');
+        setState(() {
+          _downloadingVoiceMessageId = null;
+          _isPlayingVoiceMessage = false;
+          _isVoicePaused = false;
+          _playingVoiceMessageId = null;
+          _speechError = messageText;
+        });
+        _showMessage(_am
+            ? 'የድምፅ መልዕክቱን ማጫወት አልተቻለም።'
+            : 'Could not play this voice message.');
+      }
+    } finally {
+      if (mounted && _playingVoiceMessageId == message.id) {
+        setState(() {
+          _downloadingVoiceMessageId = null;
+          _isPlayingVoiceMessage = false;
+          _isVoicePaused = false;
+          _playingVoiceMessageId = null;
+        });
+      }
+    }
+  }
+
+  bool _isPhoto(TelegramMessage message) =>
+      message.contentType == 'messagePhoto';
+
+  bool _isAnimation(TelegramMessage message) =>
+      message.contentType == 'messageAnimation';
+
+  bool _isSticker(TelegramMessage message) =>
+      message.contentType == 'messageSticker';
+
+  bool _isSupportedVisualMedia(TelegramMessage message) =>
+      _isPhoto(message) || _isAnimation(message) || _isSticker(message);
+
+  Future<String> _extractPhotoText(String path) async {
+    // First try Amharic + English together.
+    try {
+      final config = OCRConfig(
+        language: 'amh+eng',
+        engine: OCREngine.tesseract,
+      );
+
+      final text = await TesseractOcr.extractText(
+        path,
+        config: config,
+      );
+
+      if (text.trim().isNotEmpty) {
+        debugPrint('VOICEMATE: Tesseract OCR detected: $text');
+        return text.trim();
+      }
+    } catch (error) {
+      debugPrint('VOICEMATE: Tesseract OCR failed: $error');
+    }
+
+    // Fallback to the existing English/Latin OCR.
+    try {
+      final inputImage = InputImage.fromFilePath(path);
+      final recognized = await _textRecognizer.processImage(inputImage);
+
+      final text = recognized.text.trim();
+
+      if (text.isNotEmpty) {
+        debugPrint('VOICEMATE: ML Kit OCR detected: $text');
+        return text;
+      }
+    } catch (error) {
+      debugPrint('VOICEMATE: ML Kit OCR failed: $error');
+    }
+
+    return '';
+  }
+
+  Future<String?> _loadMessageMedia(TelegramMessage message) async {
+    try {
+      String path;
+
+      if (_isPhoto(message)) {
+        path = await widget.service.downloadPhoto(message);
+      } else if (_isAnimation(message)) {
+        path = await widget.service.downloadAnimation(message);
+      } else if (_isSticker(message)) {
+        path = await widget.service.downloadSticker(message);
+      } else {
+        return null;
+      }
+
+      final file = File(path);
+      if (!await file.exists()) {
+        throw StateError('Downloaded media file does not exist.');
+      }
+
+      if (_isPhoto(message)) {
+        final extractedText = await _extractPhotoText(path);
+
+        if (extractedText.isNotEmpty) {
+          _ocrTextByMessageId[message.id] = extractedText;
+        } else {
+          _ocrTextByMessageId.remove(message.id);
+        }
+      }
+
+      if (mounted) {
+        setState(() {
+          _mediaErrors.remove(message.id);
+        });
+      }
+
+      return path;
+    } catch (error) {
+      _mediaErrors[message.id] = error.toString();
+
+      debugPrint(
+        'VOICEMATE: Could not load media for message ${message.id}: $error',
+      );
+
+      if (mounted) setState(() {});
+
+      return null;
+    }
+  }
+
+  Future<String?> _getMessageMediaPath(TelegramMessage message) {
+    return _mediaLoadFutures.putIfAbsent(
+      message.id,
+      () => _loadMessageMedia(message),
+    );
+  }
+
+  Future<String> _getMessageTextForReading(
+    TelegramMessage message,
+  ) async {
+    if (_isPhoto(message)) {
+      // Wait for download and OCR to finish.
+      await _getMessageMediaPath(message);
+
+      final detectedText = _ocrTextByMessageId[message.id]?.trim() ?? '';
+
+      debugPrint(
+        'VOICEMATE: OCR text selected for reading: $detectedText',
+      );
+
+      if (detectedText.isNotEmpty) {
+        return detectedText;
+      }
+
+      return _am
+          ? 'ፎቶ ተቀብለዋል። ሊነበብ የሚችል ጽሑፍ አልተገኘም።'
+          : 'A photo was received, but no readable text was detected.';
+    }
+
+    if (message.text.trim().isNotEmpty) {
+      return message.text.trim();
+    }
+
+    return _am ? 'ይህ የጽሑፍ መልዕክት አይደለም።' : 'This is not a text message.';
+  }
+
+  Future<String> _getMessageContentForSpeech(
+    TelegramMessage message,
+  ) async {
+    final text = message.text.trim();
+
+    if (_isPhoto(message)) {
+      // Always wait for the photo download and OCR, even when it has a caption.
+      await _getMessageMediaPath(message);
+      final extractedText = _ocrTextByMessageId[message.id]?.trim() ?? '';
+
+      if (extractedText.isNotEmpty) {
+        final ocrAnnouncement = _am
+            ? 'በፎቶው ውስጥ የተገኘው ጽሑፍ፦ $extractedText'
+            : 'Text found in the photo: $extractedText';
+        return text.isEmpty ? ocrAnnouncement : '$text. $ocrAnnouncement';
+      }
+
+      if (text.isNotEmpty) return text;
+
+      return _am
+          ? 'ፎቶ ደርሷል። ሊነበብ የሚችል ጽሑፍ አልተገኘም።'
+          : 'A photo was received, but no readable text was detected.';
+    }
+
+    // Preserve ordinary text messages, including emojis.
+    if (text.isNotEmpty) return text;
+
+    if (_isAnimation(message)) {
+      return _am ? 'አኒሜሽን GIF ደርሷል።' : 'An animated GIF was received.';
+    }
+
+    if (_isSticker(message)) {
+      return _am ? 'ስቲከር ደርሷል።' : 'A sticker was received.';
+    }
+
+    return _am ? 'የሚዲያ መልዕክት ደርሷል።' : 'A media message was received.';
+  }
+
+  Widget _buildMessageMedia(TelegramMessage message) {
+    final isSticker = _isSticker(message);
+
+    return FutureBuilder<String?>(
+      future: _getMessageMediaPath(message),
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 12),
+            child: SizedBox(
+              width: isSticker ? 150 : double.infinity,
+              height: isSticker ? 150 : 190,
+              child: const Center(
+                child: CircularProgressIndicator(),
+              ),
+            ),
+          );
+        }
+
+        final path = snapshot.data;
+
+        if (path == null || path.isEmpty) {
+          return Padding(
+            padding: const EdgeInsets.symmetric(vertical: 8),
+            child: Text(
+              _am ? 'ሚዲያውን መጫን አልተቻለም።' : 'Could not load this media.',
+            ),
+          );
+        }
+
+        final image = Image.file(
+          File(path),
+          fit: BoxFit.contain,
+          width: isSticker ? 190 : double.infinity,
+          height: isSticker ? 190 : 280,
+          errorBuilder: (context, error, stackTrace) {
+            return Text(
+              _am ? 'ምስሉን ማሳየት አልተቻለም።' : 'Could not display this image.',
+            );
+          },
+        );
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            if (isSticker)
+              Center(child: image)
+            else
+              ClipRRect(
+                borderRadius: BorderRadius.circular(10),
+                child: image,
+              ),
+            if (_isPhoto(message)) ...[
+              const SizedBox(height: 8),
+              if (_ocrTextByMessageId.containsKey(message.id))
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  decoration: BoxDecoration(
+                    color:
+                        Theme.of(context).colorScheme.surfaceContainerHighest,
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        _am ? 'በፎቶው ውስጥ የተገኘ ጽሑፍ' : 'Text detected in photo',
+                        style: Theme.of(context).textTheme.labelLarge,
+                      ),
+                      const SizedBox(height: 5),
+                      SelectableText(
+                        _ocrTextByMessageId[message.id]!,
+                        style: Theme.of(context).textTheme.bodyLarge,
+                      ),
+                    ],
+                  ),
+                )
+              else
+                Text(
+                  _am
+                      ? 'በፎቶው ውስጥ ሊነበብ የሚችል የእንግሊዝኛ ጽሑፍ አልተገኘም።'
+                      : 'No readable Latin-script text was detected in this photo.',
+                  style: Theme.of(context).textTheme.bodySmall,
+                ),
+            ],
+          ],
+        );
+      },
+    );
+  }
+
+  bool _isVoiceNote(TelegramMessage message) {
+    if (message.contentType == 'messageVoiceNote') return true;
+
+    final content = message.rawData['content'];
+    if (content is Map) {
+      return content['@type'] == 'messageVoiceNote';
+    }
+
+    return false;
+  }
+
+  Future<void> _announceReceivedVoiceMessage(
+    TelegramMessage message,
+  ) async {
+    if (!mounted || _awaitingNotificationReplyChoice) return;
+
+    // Keep this exact message pending until the user taps and answers.
+    _incomingVoiceReplyTimer?.cancel();
+    _pendingIncomingVoiceMessage = message;
+    _awaitingIncomingVoiceReply = true;
+
+    final sender = message.senderName.trim().isNotEmpty
+        ? message.senderName.trim()
+        : widget.chat.title;
+
+    final prompt = _am
+        ? 'ከ $sender የድምፅ መልዕክት ደርሶዎታል። እንዳጫውትልዎት ይፈልጋሉ?'
+        : '$sender sent you a voice message. Would you like me to play it?';
+
+    setState(() {
+      _voiceStatus = prompt;
+    });
+
+    try {
+      await _speakAutomatically(prompt);
+      if (!mounted || !_awaitingIncomingVoiceReply) return;
+
+      final instruction = _am
+          ? 'ለመመለስ በውይይቱ ውስጥ ባለ ማንኛውም ቦታ ይንኩና አዎ ወይም አይ ይበሉ።'
+          : 'Tap anywhere in the conversation, then say yes or no.';
+      setState(() => _voiceStatus = instruction);
+      await _speakAutomatically(instruction);
+    } catch (error) {
+      debugPrint('VOICEMATE: Voice-note announcement failed: $error');
+    }
+
+    if (!mounted || !_awaitingIncomingVoiceReply) return;
+
+    // Keep the pending question available until the user taps and answers.
+  }
+
+  Future<void> _startHoldVoiceRecording() async {
+    if (_isRecordingVoice ||
+        _isSendingVoiceMessage ||
+        _isListening ||
+        _isInitializingSpeech ||
+        _pendingVoicePath != null) {
+      return;
+    }
+
+    _voiceHoldStarted = true;
+    try {
+      final permitted = await _voiceRecorder.hasPermission();
+      // The user may release while Android is displaying the permission dialog.
+      if (!_voiceHoldStarted || !mounted) return;
+      if (!permitted) {
+        _voiceHoldStarted = false;
+        _showMessage(_am
+            ? 'የማይክሮፎን ፈቃድ ያስፈልጋል።'
+            : 'Microphone permission is required to record a voice message.');
+        return;
+      }
+
+      final directory = await getTemporaryDirectory();
+      if (!_voiceHoldStarted || !mounted) return;
+      final path =
+          '${directory.path}${Platform.pathSeparator}voicemate_voice_${DateTime.now().microsecondsSinceEpoch}.ogg';
+
+      await _audioPlayer.stop();
+      if (!_voiceHoldStarted || !mounted) return;
+
+      await _voiceRecorder.start(
+        const RecordConfig(
+          encoder: AudioEncoder.opus,
+          sampleRate: 48000,
+          numChannels: 1,
+          bitRate: 64000,
+        ),
+        path: path,
+      );
+
+      // If the finger was released while recorder.start() was still pending,
+      // stop immediately instead of leaving the microphone recording silently.
+      if (!_voiceHoldStarted || !mounted) {
+        final stoppedPath = await _voiceRecorder.stop();
+        final cleanupPath = stoppedPath ?? path;
+        final file = File(cleanupPath);
+        if (await file.exists()) await file.delete();
+        return;
+      }
+      _voiceRecordingClock
+        ..reset()
+        ..start();
+      setState(() {
+        _isRecordingVoice = true;
+        _voiceStatus = _am
+            ? 'ድምፅ እየቀረጽኩ ነው። ሲጨርሱ እጅዎን ያንሱ።'
+            : 'Recording voice message. Release your finger when you finish.';
+      });
+      // Do not play TTS while recording: the phone speaker could be captured
+      // in the outgoing voice note. The on-screen live status is accessible.
+    } catch (error) {
+      _voiceHoldStarted = false;
+      if (mounted) {
+        setState(() {
+          _isRecordingVoice = false;
+          _voiceStatus =
+              _am ? 'ድምፅ መቅረጽ አልተቻለም።' : 'Could not start voice recording.';
+        });
+        _showMessage('$_voiceStatus $error');
+      }
+    }
+  }
+
+  Future<void> _finishHoldVoiceRecording() async {
+    if (!_voiceHoldStarted) return;
+    _voiceHoldStarted = false;
+    if (!_isRecordingVoice) return;
+
+    _voiceRecordingClock.stop();
+    final duration = _voiceRecordingClock.elapsed.inSeconds;
+    try {
+      final path = await _voiceRecorder.stop();
+      if (!mounted) return;
+      if (path == null || path.isEmpty || duration < 1) {
+        if (path != null && path.isNotEmpty) {
+          final file = File(path);
+          if (await file.exists()) await file.delete();
+        }
+        setState(() {
+          _isRecordingVoice = false;
+          _voiceStatus = _am
+              ? 'ቀረጻው በጣም አጭር ነው። እንደገና ይሞክሩ።'
+              : 'Recording was too short. Please try again.';
+        });
+        _showMessage(_voiceStatus);
+        return;
+      }
+
+      setState(() {
+        _isRecordingVoice = false;
+        _pendingVoicePath = path;
+        _pendingVoiceDurationSeconds = duration;
+        _voiceStatus = _am
+            ? 'የድምፅ መልዕክቱ ተቀርጿል። ከመላክዎ በፊት ያዳምጡት ወይም ይሰርዙት።'
+            : 'Voice message recorded. Preview it or delete it before sending.';
+      });
+      unawaited(_speakAutomatically(_voiceStatus));
+    } catch (error) {
+      if (mounted) {
+        setState(() {
+          _isRecordingVoice = false;
+          _voiceStatus =
+              _am ? 'ቀረጻውን ማቆም አልተቻለም።' : 'Could not finish the recording.';
+        });
+        _showMessage('$_voiceStatus $error');
+      }
+    }
+  }
+
+  Future<void> _previewPendingVoiceMessage() async {
+    final path = _pendingVoicePath;
+    if (path == null) return;
+    try {
+      await _audioPlayer.stop();
+      await _audioPlayer.play(DeviceFileSource(path));
+    } catch (error) {
+      _showMessage(_am
+          ? 'ቀረጻውን ማጫወት አልተቻለም። $error'
+          : 'Could not preview the recording. $error');
+    }
+  }
+
+  Future<void> _discardPendingVoiceMessage() async {
+    final path = _pendingVoicePath;
+    setState(() {
+      _pendingVoicePath = null;
+      _pendingVoiceDurationSeconds = 0;
+      _voiceStatus = _am ? 'ቀረጻው ተሰርዟል።' : 'Voice recording discarded.';
+    });
+    if (path != null) {
+      try {
+        final file = File(path);
+        if (await file.exists()) await file.delete();
+      } catch (_) {}
+    }
+    if (mounted) unawaited(_speakAutomatically(_voiceStatus));
+  }
+
+  Future<void> _sendPendingVoiceMessage() async {
+    final path = _pendingVoicePath;
+    if (path == null || _isSendingVoiceMessage) return;
+    setState(() {
+      _isSendingVoiceMessage = true;
+      _voiceStatus =
+          _am ? 'የድምፅ መልዕክቱን በመላክ ላይ...' : 'Sending voice message...';
+    });
+    try {
+      await widget.service.sendVoiceMessage(
+        chatId: widget.chat.id,
+        filePath: path,
+        durationSeconds: _pendingVoiceDurationSeconds,
+        replyToMessageId: _replyToMessage?.id,
+      );
+      if (!mounted) return;
+      setState(() {
+        _pendingVoicePath = null;
+        _pendingVoiceDurationSeconds = 0;
+        _replyToMessage = null;
+        _voiceStatus =
+            _am ? 'የድምፅ መልዕክቱ ተልኳል።' : 'Voice message sent successfully.';
+      });
+      try {
+        final file = File(path);
+        if (await file.exists()) {
+          await file.delete();
+        }
+      } catch (error) {
+        debugPrint('VOICEMATE: Could not delete sent voice recording: $error');
+      }
+
+      if (mounted) {
+        unawaited(_speakAutomatically(_voiceStatus));
+      }
+    } catch (error) {
+      if (mounted) {
+        setState(() => _voiceStatus = _am
+            ? 'የድምፅ መልዕክቱን መላክ አልተቻለም።'
+            : 'Could not send the voice message.');
+        _showMessage('$_voiceStatus $error');
+      }
+    } finally {
+      if (mounted) setState(() => _isSendingVoiceMessage = false);
+    }
+  }
+
+  Future<void> _playLatestVoiceMessage() async {
+    final voiceMessages = _messages.where(_isVoiceNote).toList();
+    if (voiceMessages.isEmpty) {
+      final prompt = _am
+          ? 'የድምፅ መልዕክት አልተገኘም።'
+          : 'There are no voice messages in this chat.';
+      setState(() => _voiceStatus = prompt);
+      await _speakAutomatically(prompt);
+      return;
+    }
+    await _playVoiceMessage(voiceMessages.last);
+  }
+
   Future<void> _readMessagesAloud({
     bool latestOnly = false,
   }) async {
@@ -328,17 +993,83 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       return;
     }
 
-    var readableMessages =
-        _messages.where((message) => message.text.trim().isNotEmpty).toList();
+    if (_messages.isEmpty) {
+      final message = _am
+          ? 'በዚህ ውይይት ውስጥ መልዕክት አልተገኘም።'
+          : 'There are no messages in this conversation.';
 
-    if (latestOnly && readableMessages.isNotEmpty) {
-      readableMessages = [readableMessages.last];
+      setState(() => _voiceStatus = message);
+      await _speakAutomatically(message);
+      return;
     }
 
+    // The service stores messages oldest-first.
+    final orderedMessages = List<TelegramMessage>.from(_messages)
+      ..sort((a, b) => a.date.compareTo(b.date));
+
+    if (latestOnly) {
+      // Select the actual newest message BEFORE filtering its content.
+      final latest = orderedMessages.last;
+
+      if (_isVoiceNote(latest)) {
+        await _askToPlayLatestVoiceMessage(latest);
+        return;
+      }
+
+      final outgoing = latest.isOutgoing;
+      final contact = widget.chat.title;
+
+      final introduction = _am
+          ? (outgoing
+              ? 'ወደ $contact የላኩት የመጨረሻ መልዕክት፦'
+              : 'ከ$contact የደረሰዎት የመጨረሻ መልዕክት፦')
+          : (outgoing
+              ? 'Your latest sent message to $contact is:'
+              : 'Your latest received message from $contact is:');
+
+      final content = await _getMessageTextForReading(latest);
+
+      final announcement = '$introduction $content';
+
+      setState(() {
+        _isSpeaking = true;
+        _stopRequested = false;
+        _speechError = null;
+        _voiceStatus = announcement;
+      });
+
+      try {
+        debugPrint('VOICEMATE: Text selected for reading: $content');
+        debugPrint('VOICEMATE: Full speech announcement: $announcement');
+
+        await _speakAutomatically(announcement);
+      } catch (error) {
+        if (mounted) {
+          _showMessage(
+            'Speech playback failed: $error',
+            announce: false,
+          );
+        }
+      } finally {
+        if (mounted) {
+          setState(() => _isSpeaking = false);
+        }
+      }
+
+      return;
+    }
+
+    final readableMessages = orderedMessages.where((message) {
+      return _isVoiceNote(message) ||
+          message.text.trim().isNotEmpty ||
+          _isSupportedVisualMedia(message);
+    }).toList();
+
     if (readableMessages.isEmpty) {
-      _showMessage(
-        _am ? 'ለማንበብ የሚችል ጽሑፍ የለም።' : 'There are no text messages to read.',
-      );
+      final message =
+          _am ? 'ለማንበብ የሚችል መልዕክት የለም።' : 'There are no readable messages.';
+
+      _showMessage(message);
       return;
     }
 
@@ -352,26 +1083,77 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       for (final message in readableMessages) {
         if (_stopRequested || !mounted) break;
 
-        await _speakAutomatically(message.text.trim());
+        if (_isVoiceNote(message)) {
+          await _askToPlayLatestVoiceMessage(message);
+        } else {
+          final sender = message.isOutgoing
+              ? (_am ? 'እርስዎ የላኩት።' : 'You sent:')
+              : (_am ? 'የደረሰዎት መልዕክት።' : 'Received message:');
+
+          final content = await _getMessageTextForReading(message);
+
+          if (!mounted || _stopRequested) return;
+
+          final senderName = message.senderName.trim();
+
+          final announcement = senderName.isEmpty
+              ? '$sender $content'
+              : '$sender $senderName: $content';
+
+          await _speakAutomatically(announcement);
+        }
       }
     } catch (error) {
-      if (mounted && !_stopRequested) {
-        final errorText = error.toString().replaceFirst('Bad state: ', '');
-
-        setState(() {
-          _speechError = errorText;
-        });
-
-        _showMessage(errorText);
+      if (mounted) {
+        _showMessage(
+          'Speech playback failed: $error',
+          announce: false,
+        );
       }
     } finally {
       if (mounted) {
-        setState(() {
-          _isSpeaking = false;
-          _stopRequested = false;
-        });
+        setState(() => _isSpeaking = false);
       }
     }
+  }
+
+  Future<void> _askToPlayLatestVoiceMessage(
+    TelegramMessage message,
+  ) async {
+    if (!mounted) return;
+
+    _incomingVoiceReplyTimer?.cancel();
+
+    final outgoing = message.isOutgoing;
+    final contact = widget.chat.title;
+
+    final prompt = _am
+        ? (outgoing
+            ? 'ወደ $contact የላኩት የመጨረሻ መልዕክት የድምፅ መልዕክት ነው። ማጫወት ይፈልጋሉ?'
+            : 'ከ$contact የደረሰዎት የመጨረሻ መልዕክት የድምፅ መልዕክት ነው። ማጫወት ይፈልጋሉ?')
+        : (outgoing
+            ? 'Your latest sent message to $contact is a voice message. Would you like to play it?'
+            : 'Your latest received message from $contact is a voice message. Would you like to play it?');
+
+    setState(() {
+      _pendingIncomingVoiceMessage = message;
+      _awaitingIncomingVoiceReply = true;
+      _isListening = false;
+      _voiceStatus = prompt;
+    });
+
+    await _speakAutomatically(prompt);
+
+    if (!mounted || !_awaitingIncomingVoiceReply) return;
+
+    _voiceCommandHandled = false;
+
+    final instruction = _am
+        ? 'የድምፅ መልዕክቱን ለማጫወት ከፈለጉ በውይይቱ ላይ የትም ቦታ ይንኩና አዎ ይበሉ። ካልፈለጉ አይ ይበሉ።'
+        : 'To replay the voice message, tap anywhere in the conversation and say yes. Say no if you do not want to replay it.';
+
+    setState(() => _voiceStatus = instruction);
+    await _speakAutomatically(instruction);
   }
 
   Future<void> _readNextNotificationMessage() async {
@@ -383,15 +1165,59 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     }
 
     final message = widget.notificationMessages[_notificationIndex];
-    final content = message.text.trim().isEmpty
-        ? (_am ? 'የጽሑፍ ያልሆነ መልዕክት ደርሷል።' : 'You received a non-text message.')
-        : message.text.trim();
+
+    if (_isVoiceNote(message)) {
+      setState(() {
+        _replyToMessage = message;
+        _isSpeaking = false;
+      });
+
+      await _announceReceivedVoiceMessage(message);
+      return;
+    }
 
     setState(() {
       _isSpeaking = true;
       _stopRequested = false;
       _replyToMessage = message;
       _awaitingNotificationReplyChoice = false;
+      _awaitingNotificationVoicePlaybackChoice = false;
+    });
+
+    // Voice notes need a playback question, not a text announcement.
+    if (!message.isOutgoing && message.contentType == 'messageVoiceNote') {
+      final sender = message.senderName.trim().isNotEmpty
+          ? message.senderName.trim()
+          : widget.chat.title;
+
+      final prompt = _am
+          ? 'ከ $sender የድምፅ መልዕክት ደርሶዎታል። እንዳጫውትልዎት ይፈልጋሉ? አዎ ወይም አይ ይበሉ።'
+          : '$sender sent you a voice message. Would you like me to play it? Say yes or no.';
+
+      setState(() {
+        _isSpeaking = false;
+        _awaitingNotificationVoicePlaybackChoice = true;
+        _pendingIncomingVoiceMessage = message;
+        _awaitingIncomingVoiceReply = true;
+        _voiceStatus = prompt;
+      });
+
+      await _speakAutomatically(prompt);
+
+      if (!mounted || !_awaitingNotificationVoicePlaybackChoice) return;
+
+      final instruction = _am
+          ? 'ለመመለስ በውይይቱ ላይ የትም ቦታ ይንኩና አዎ ወይም አይ ይበሉ።'
+          : 'Tap anywhere in the conversation, then say yes or no.';
+      setState(() => _voiceStatus = instruction);
+      await _speakAutomatically(instruction);
+      return;
+    }
+
+    // Normal text notification.
+    final content = await _getMessageContentForSpeech(message);
+
+    setState(() {
       _voiceStatus = _am
           ? 'አዲስ መልዕክት ${_notificationIndex + 1} ከ ${widget.chat.title}።'
           : 'New message ${_notificationIndex + 1} from ${widget.chat.title}.';
@@ -401,21 +1227,30 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       await _speakAutomatically(content);
       if (!mounted || _stopRequested) return;
 
-      // Mark this notification as read only after its audio has finished.
       widget.service.markMessagesAsRead(
         chatId: widget.chat.id,
         messageIds: [message.id],
       );
 
       final prompt = _am
-          ? 'ለዚህ መልዕክት ምላሽ መስጠት ይፈልጋሉ? አዎ ወይም አይ ይበሉ።'
-          : 'Would you like to reply to this message? Say yes or no.';
+          ? 'ለዚህ መልዕክት ምላሽ መስጠት ይፈልጋሉ?'
+          : 'Would you like to reply to this message?';
+
       setState(() {
         _isSpeaking = false;
         _awaitingNotificationReplyChoice = true;
         _voiceStatus = prompt;
       });
+
       await _speakAutomatically(prompt);
+
+      if (!mounted || !_awaitingNotificationReplyChoice) return;
+
+      final instruction = _am
+          ? 'ለመመለስ በውይይቱ ላይ የትም ቦታ ይንኩና አዎ ወይም አይ ይበሉ።'
+          : 'Tap anywhere in the conversation, then say yes or no.';
+      setState(() => _voiceStatus = instruction);
+      await _speakAutomatically(instruction);
     } catch (error) {
       if (!mounted) return;
       setState(() {
@@ -458,8 +1293,70 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     if (mounted) {
       setState(() {
         _isSpeaking = false;
+        _isPlayingVoiceMessage = false;
+        _isVoicePaused = false;
+        _playingVoiceMessageId = null;
       });
     }
+  }
+
+  Future<void> _handleVoiceNavigationTap() async {
+    if (_isInitializingSpeech ||
+        _isProcessingVoiceCommand ||
+        _isRecordingVoice ||
+        _isAnnouncingVoiceCommands) {
+      return;
+    }
+
+    // Preserve existing yes/no confirmation behavior.
+    if (_awaitingIncomingVoiceReply ||
+        _awaitingNotificationReplyChoice ||
+        _awaitingNotificationVoicePlaybackChoice) {
+      await _handleConversationTap();
+      return;
+    }
+
+    // First tap: announce available commands.
+    if (!_hasAnnouncedVoiceCommands) {
+      _hasAnnouncedVoiceCommands = true;
+      _isAnnouncingVoiceCommands = true;
+
+      final help = _am
+          ? 'መልዕክቶችን አንብብ፣ የመጨረሻውን መልዕክት አንብብ፣ መልዕክት ላክ፣ መልስ ስጥ፣ ድምፅ መልዕክት ለመቅረጽ በስክሪኑ ላይ ተጭነው ይያዙና ሲጨርሱ ይልቀቁ፣ አረጋግጥ፣ ሰርዝ፣ አቁም ወይም ተመለስ ይበሉ።'
+          : 'Say read messages, read the latest message, send message, or reply. To record a voice message, press and hold anywhere in the conversation, then release when finished. Preview it and tap Send. Say confirm, cancel, stop reading, or go back.';
+
+      if (mounted) {
+        setState(() => _voiceStatus = help);
+      }
+
+      try {
+        await _speakAutomatically(help);
+      } finally {
+        _isAnnouncingVoiceCommands = false;
+      }
+
+      return;
+    }
+
+    // Subsequent taps use the existing voice-navigation behavior.
+    await _handleConversationTap();
+  }
+
+  Future<void> _handleConversationTap() async {
+    if (_isInitializingSpeech ||
+        _isProcessingVoiceCommand ||
+        _isRecordingVoice) {
+      return;
+    }
+
+    // A tap is the explicit confirmation that the user is ready to answer.
+    if (_awaitingIncomingVoiceReply ||
+        _awaitingNotificationReplyChoice ||
+        _awaitingNotificationVoicePlaybackChoice) {
+      _voiceCommandHandled = false;
+    }
+
+    await _toggleVoiceInput();
   }
 
   Future<void> _toggleVoiceInput() async {
@@ -636,6 +1533,162 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   String _compactVoiceText(String value) =>
       value.toLowerCase().replaceAll(RegExp(r'[\s፣።!?.,:;]+'), '');
 
+  bool _isPendingVoicePlayCommand(String value, String compact) {
+    return <String>{
+          'play',
+          'listen',
+          'replay',
+          'play recording',
+          'play the recording',
+          'play recorded',
+          'play recorded voice',
+          'play recorded message',
+          'listen to recording',
+          'listen to the recording',
+          'replay recording',
+        }.contains(value) ||
+        compact == 'አጫውት' ||
+        compact == 'አዳምጥ' ||
+        compact.contains('ቀረጻውንአጫውት') ||
+        compact.contains('ድምፁንአጫውት') ||
+        compact.contains('ድምጹንአጫውት') ||
+        compact.contains('ቀረጻውንአዳምጥ');
+  }
+
+  bool _isPendingVoiceSendCommand(String value, String compact) {
+    return <String>{
+          'send',
+          'send it',
+          'send recording',
+          'send the recording',
+          'send voice',
+          'send voice message',
+          'send a voice message',
+          'send the voice message',
+        }.contains(value) ||
+        compact == 'ላክ' ||
+        compact.contains('ቀረጻውንላክ') ||
+        compact.contains('ድምፁንላክ') ||
+        compact.contains('ድምጹንላክ');
+  }
+
+  bool _isPendingVoiceDeleteCommand(String value, String compact) {
+    return <String>{
+          'delete',
+          'discard',
+          'cancel recording',
+          'delete recording',
+          'discard recording',
+          'delete voice message',
+        }.contains(value) ||
+        compact == 'ሰርዝ' ||
+        compact == 'ተወው' ||
+        compact.contains('ቀረጻውንሰርዝ') ||
+        compact.contains('ድምፁንሰርዝ') ||
+        compact.contains('ድምጹንሰርዝ');
+  }
+
+  bool _isPlayVoiceCommand(String value, String compact) {
+    final english = <String>{
+      'play',
+      'play it',
+      'play voice',
+      'play voice message',
+      'play the voice message',
+      'play recorded',
+      'play recorded voice',
+      'play recorded voice message',
+      'play recording',
+      'play the recording',
+      'listen',
+      'listen to it',
+      'listen to voice',
+      'listen to voice message',
+      'replay',
+      'replay voice',
+      'replay voice message',
+      'play latest voice',
+      'play last voice',
+    };
+
+    final amharic = <String>{
+      'አጫውት',
+      'አዳምጥ',
+      'ድምፁንአጫውት',
+      'ድምጹንአጫውት',
+      'የድምፅመልዕክትአጫውት',
+      'የድምጽመልዕክትአጫውት',
+      'የድምፅመልእክትአጫውት',
+      'የድምጽመልእክትአጫውት',
+      'የተቀዳውንድምፅአጫውት',
+      'የተቀዳውንድምጽአጫውት',
+      'እንደገናአጫውት',
+    };
+
+    return english.contains(value) ||
+        amharic.contains(compact) ||
+        value.contains('play voice message') ||
+        value.contains('play the voice message') ||
+        value.contains('play recorded') ||
+        value.contains('play recording') ||
+        value.contains('listen to voice') ||
+        value.contains('replay voice') ||
+        compact.contains('የድምፅመልዕክትአጫውት') ||
+        compact.contains('የድምጽመልዕክትአጫውት') ||
+        compact.contains('የድምፅመልእክትአጫውት') ||
+        compact.contains('የድምጽመልእክትአጫውት');
+  }
+
+  bool _isRecordVoiceCommand(String value, String compact) {
+    final english = <String>{
+      'send voice',
+      'send a voice',
+      'send voice message',
+      'send a voice message',
+      'send voice note',
+      'send a voice note',
+      'record voice',
+      'record a voice',
+      'record voice message',
+      'record a voice message',
+      'record voice note',
+      'record audio',
+      'record audio message',
+      'send audio',
+      'send audio message',
+      'make a voice message',
+      'make voice message',
+      'create a voice message',
+      'voice message',
+      'voice note',
+    };
+
+    final amharic = <String>{
+      'የድምፅመልዕክትቅረጽ',
+      'የድምጽመልዕክትቅረጽ',
+      'የድምፅመልእክትቅረጽ',
+      'የድምጽመልእክትቅረጽ',
+      'የድምፅመልዕክትላክ',
+      'የድምጽመልዕክትላክ',
+      'የድምፅመልእክትላክ',
+      'የድምጽመልእክትላክ',
+      'ድምፅላክ',
+      'ድምጽላክ',
+      'ድምፅቅረጽ',
+      'ድምጽቅረጽ',
+    };
+
+    final englishPattern = RegExp(
+      r'\b(send|record|make|create)\b.*\b(voice|audio)\b.*\b(messages?|notes?|recording)\b',
+    );
+
+    return english.contains(value) ||
+        amharic.contains(compact) ||
+        englishPattern.hasMatch(value) ||
+        RegExp(r'\b(voice|audio)\b.*\b(messages?|notes?)\b.*\b(send|record)\b')
+            .hasMatch(value);
+  }
+
   Future<void> _handleVoiceCommand(String spokenText) async {
     final text = spokenText.trim();
     if (text.isEmpty ||
@@ -648,8 +1701,166 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     _voiceCommandHandled = true;
     _isProcessingVoiceCommand = true;
     try {
-      final value = text.toLowerCase().replaceAll(RegExp(r'\s+'), ' ').trim();
-      final compact = _compactVoiceText(text);
+      // Android speech recognition may append a full stop or comma to a
+      // short command (for example, "send message."). Normalize punctuation
+      // before matching so the compose command is not rejected as unknown.
+      final value = text
+          .toLowerCase()
+          .replaceAll('’', "'")
+          .replaceAll(RegExp(r'[\u200B\uFEFF]'), '')
+          .replaceAll(RegExp(r'^[\s,.;:!?፣።፡፦]+|[\s,.;:!?፣።፡፦]+$'), '')
+          .replaceAll(RegExp(r'\s+'), ' ')
+          .trim();
+      final compact = _compactVoiceText(value);
+
+      // ------------------------------------------------------------------
+      // RETURN TO HOME PAGE — ENGLISH AND AMHARIC
+      // ------------------------------------------------------------------
+      final goHomeCommand = value == 'go home' ||
+          value == 'home' ||
+          value == 'home page' ||
+          value == 'open home' ||
+          value == 'open home page' ||
+          value == 'return home' ||
+          value == 'return to home' ||
+          value == 'return to the home page' ||
+          value == 'return to home page' ||
+          value == 'go to home' ||
+          value == 'go to the home page' ||
+          value == 'back to home' ||
+          value == 'back to the home page' ||
+          value == 'go back home' ||
+          value == 'take me home' ||
+          compact.contains('ወደቤትተመለስ') ||
+          compact.contains('ወደመነሻገጽተመለስ') ||
+          compact.contains('ወደመነሻገጽ') ||
+          compact.contains('መነሻገጽክፈት') ||
+          compact.contains('ወደቤትሂድ') ||
+          compact == 'መነሻ' ||
+          compact == 'መነሻገጽ';
+
+      if (goHomeCommand) {
+        await _stopReading();
+
+        if (!mounted) return;
+
+        final response =
+            _am ? 'ወደ መነሻ ገጽ እመለሳለሁ።' : 'I am returning to the Home page.';
+
+        try {
+          await _speakAutomatically(response);
+        } catch (_) {
+          // Continue navigation even if speech fails.
+        }
+
+        if (!mounted) return;
+
+        Navigator.of(context).pop('goHome');
+        return;
+      }
+
+      // ------------------------------------------------------------
+      // PENDING VOICE RECORDING COMMANDS
+      // These commands must be checked BEFORE message composition,
+      // text confirmation, and normal chat commands.
+      // ------------------------------------------------------------
+
+      if (_pendingVoicePath != null) {
+        if (_isPendingVoicePlayCommand(value, compact)) {
+          await _previewPendingVoiceMessage();
+          return;
+        }
+
+        if (_isPendingVoiceSendCommand(value, compact)) {
+          await _sendPendingVoiceMessage();
+          return;
+        }
+
+        if (_isPendingVoiceDeleteCommand(value, compact)) {
+          await _discardPendingVoiceMessage();
+          return;
+        }
+      }
+
+      if (_awaitingNotificationVoicePlaybackChoice &&
+          _pendingIncomingVoiceMessage != null) {
+        final yes = value == 'yes' ||
+            value == 'yeah' ||
+            value == 'yep' ||
+            value == 'sure' ||
+            value == 'okay' ||
+            value == 'ok' ||
+            _isPlayVoiceCommand(value, compact) ||
+            compact == 'አዎ' ||
+            compact == 'አዎን' ||
+            compact == 'እሺ';
+
+        final no = value == 'no' ||
+            value == 'nope' ||
+            value == 'not now' ||
+            compact == 'አይ' ||
+            compact == 'አይደለም';
+
+        if (yes || no) {
+          _incomingVoiceReplyTimer?.cancel();
+
+          final selectedMessage = _pendingIncomingVoiceMessage!;
+
+          setState(() {
+            _awaitingNotificationVoicePlaybackChoice = false;
+            _awaitingIncomingVoiceReply = false;
+            _pendingIncomingVoiceMessage = null;
+            _isListening = false;
+          });
+
+          if (yes) {
+            final response =
+                _am ? 'የድምፅ መልዕክቱን እያጫወትኩ ነው።' : 'Playing the voice message.';
+
+            setState(() => _voiceStatus = response);
+            await _speakAutomatically(response);
+
+            // Play the exact notification voice message.
+            if (!mounted) return;
+            await _playVoiceMessage(selectedMessage);
+          } else {
+            final response = _am ? 'እሺ። አላጫውተውም።' : 'Okay. I will not play it.';
+
+            setState(() => _voiceStatus = response);
+            await _speakAutomatically(response);
+          }
+
+          if (!mounted) return;
+
+          // Ask about replying after the playback decision.
+          final replyPrompt = _am
+              ? 'ለዚህ መልዕክት ምላሽ መስጠት ይፈልጋሉ? አዎ ወይም አይ ይበሉ።'
+              : 'Would you like to reply to this message? Say yes or no.';
+
+          setState(() {
+            _awaitingNotificationReplyChoice = true;
+            _voiceStatus = replyPrompt;
+          });
+
+          await _speakAutomatically(replyPrompt);
+
+          if (!mounted || !_awaitingNotificationReplyChoice) return;
+
+          final instruction = _am
+              ? 'ለመመለስ በውይይቱ ላይ የትም ቦታ ይንኩና አዎ ወይም አይ ይበሉ።'
+              : 'Tap anywhere in the conversation, then say yes or no.';
+          setState(() => _voiceStatus = instruction);
+          await _speakAutomatically(instruction);
+          return;
+        }
+
+        final prompt = _am
+            ? 'አዎ ወይም አይ ለማለት በውይይቱ ላይ የትም ቦታ ይንኩ።'
+            : 'Tap anywhere in the conversation, then say yes or no.';
+        setState(() => _voiceStatus = prompt);
+        await _speakAutomatically(prompt);
+        return;
+      }
 
       if (_awaitingNotificationReplyChoice) {
         final yes = value == 'yes' ||
@@ -691,11 +1902,143 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         return;
       }
 
-      // While composing, the next recording is treated as message content,
-      // not as a command. It is only staged for review; it is not sent.
-      if (_isComposingVoiceMessage) {
+      // Answering whether to play an incoming voice message.
+      if (_awaitingIncomingVoiceReply && _pendingIncomingVoiceMessage != null) {
+        final yes = value == 'yes' ||
+            value == 'yeah' ||
+            value == 'yep' ||
+            value == 'sure' ||
+            value == 'okay' ||
+            value == 'ok' ||
+            _isPlayVoiceCommand(value, compact) ||
+            compact == 'አዎ' ||
+            compact == 'አዎን' ||
+            compact == 'እሺ';
+
+        final no = value == 'no' ||
+            value == 'nope' ||
+            value == 'not now' ||
+            value == 'do not play' ||
+            compact == 'አይ' ||
+            compact == 'አይደለም';
+
+        if (yes || no) {
+          _incomingVoiceReplyTimer?.cancel();
+
+          final selectedMessage = _pendingIncomingVoiceMessage!;
+
+          setState(() {
+            _awaitingIncomingVoiceReply = false;
+            _pendingIncomingVoiceMessage = null;
+            _isListening = false;
+          });
+
+          if (yes) {
+            await _speech.stop();
+
+            final response =
+                _am ? 'የድምፅ መልዕክቱን እያጫወትኩ ነው።' : 'Playing the voice message.';
+
+            setState(() => _voiceStatus = response);
+            await _speakAutomatically(response);
+
+            if (mounted) {
+              await _playVoiceMessage(selectedMessage);
+            }
+          } else {
+            final response = _am
+                ? 'እሺ። የድምፅ መልዕክቱን አላጫወትኩም።'
+                : 'Okay. I will not play the voice message.';
+
+            setState(() => _voiceStatus = response);
+            await _speakAutomatically(response);
+          }
+
+          if (!mounted) return;
+
+          if (widget.notificationMode) {
+            final replyPrompt = _am
+                ? 'ለዚህ መልዕክት መልስ መስጠት ይፈልጋሉ? አዎ ወይም አይ ይበሉ።'
+                : 'Would you like to reply to this message? Say yes or no.';
+
+            setState(() {
+              _awaitingNotificationReplyChoice = true;
+              _voiceStatus = replyPrompt;
+            });
+
+            await _speakAutomatically(replyPrompt);
+
+            if (!mounted || !_awaitingNotificationReplyChoice) return;
+
+            final instruction = _am
+                ? 'ለመመለስ በውይይቱ ላይ የትም ቦታ ይንኩና አዎ ወይም አይ ይበሉ።'
+                : 'Tap anywhere in the conversation, then say yes or no.';
+            setState(() => _voiceStatus = instruction);
+            await _speakAutomatically(instruction);
+          }
+
+          return;
+        }
+
+        // Do not interpret an unclear answer as permission to play.
+        final retryPrompt =
+            _am ? 'ይቅርታ። አዎ ወይም አይ ይበሉ።' : 'Sorry, please say yes or no.';
+
+        setState(() => _voiceStatus = retryPrompt);
+        await _speakAutomatically(retryPrompt);
+
+        if (mounted && _awaitingIncomingVoiceReply) {
+          final instruction = _am
+              ? 'በውይይቱ ላይ የትም ቦታ ይንኩና አዎ ወይም አይ ይበሉ።'
+              : 'Tap anywhere in the conversation, then say yes or no.';
+          setState(() => _voiceStatus = instruction);
+          await _speakAutomatically(instruction);
+        }
+
+        return;
+      }
+
+      final stopCommand = value == 'stop' ||
+          value == 'stop reading' ||
+          value == 'be quiet' ||
+          compact.contains('አቁም') ||
+          compact.contains('ዝምበል');
+      if (stopCommand) {
+        await _stopReading();
+        if (mounted) {
+          setState(() => _voiceStatus = _am ? 'ማንበብ ቆሟል።' : 'Reading stopped.');
+        }
+        return;
+      }
+
+      // Without a pending recording, play the latest received voice message.
+      final playVoiceCommand = value == 'play' ||
+          value == 'listen' ||
+          value == 'replay' ||
+          value == 'play voice' ||
+          value == 'play voice message' ||
+          value == 'play the voice message' ||
+          value == 'play latest voice' ||
+          value == 'play last voice' ||
+          compact == 'አጫውት' ||
+          compact == 'አዳምጥ' ||
+          compact.contains('የድምፅመልዕክትአጫውት') ||
+          compact.contains('የድምጽመልዕክትአጫውት') ||
+          compact.contains('የድምፅመልእክትአጫውት') ||
+          compact.contains('የድምጽመልእክትአጫውት');
+
+      if (playVoiceCommand) {
+        await _playLatestVoiceMessage();
+        return;
+      }
+
+      if (_isRecordVoiceCommand(value, compact)) {
         _isComposingVoiceMessage = false;
-        await _prepareMessageDraft(text);
+        final prompt = _am
+            ? 'የድምፅ መልዕክት ለመቅረጽ በውይይቱ ላይ ባለ ቦታ ጣትዎን ተጭነው ይያዙ። ሲጨርሱ ይልቀቁ። ከዚያ ቀረጻውን ያዳምጡና ላክ ይጫኑ።'
+            : 'To record a voice message, press and hold anywhere in the conversation area. Recording starts only while you hold. Release when you finish, preview the recording, then tap Send.';
+        setState(() => _voiceStatus = prompt);
+        await _speakAutomatically(prompt);
         return;
       }
 
@@ -731,16 +2074,10 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         return;
       }
 
-      final stopCommand = value == 'stop' ||
-          value == 'stop reading' ||
-          value == 'be quiet' ||
-          compact.contains('አቁም') ||
-          compact.contains('ዝምበል');
-      if (stopCommand) {
-        await _stopReading();
-        if (mounted) {
-          setState(() => _voiceStatus = _am ? 'ማንበብ ቆሟል።' : 'Reading stopped.');
-        }
+      // This mode is for dictating a text message, not recording a voice note.
+      if (_isComposingVoiceMessage) {
+        _isComposingVoiceMessage = false;
+        await _prepareMessageDraft(text);
         return;
       }
 
@@ -779,15 +2116,24 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           value == 'reply to the last message' ||
           compact.contains('መልስ') ||
           compact.contains('መልስስጥ');
-      final composeCommand = value == 'send message' ||
-          value == 'send a message' ||
-          value == 'compose message' ||
-          value == 'write message' ||
-          value == 'new message' ||
+      final composeCommand = <String>{
+            'send message',
+            'send a message',
+            'send me a message',
+            'compose message',
+            'compose a message',
+            'write message',
+            'write a message',
+            'new message',
+            'start a message',
+            'start composing',
+          }.contains(value) ||
           compact == 'መልዕክትላክ' ||
           compact == 'መልእክትላክ' ||
           compact == 'መልዕክትጻፍ' ||
-          compact == 'መልእክትጻፍ';
+          compact == 'መልእክትጻፍ' ||
+          compact == 'መልዕክትመላክ' ||
+          compact == 'መልእክትመላክ';
       if (replyCommand || composeCommand) {
         if (replyCommand) {
           final target =
@@ -811,19 +2157,41 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
                 ? 'ማይክሮፎኑን ይጫኑና የሚልኩትን መልዕክት ይናገሩ። ሲጨርሱ እንደገና ይጫኑ።'
                 : 'Tap the microphone to start recording your message. Speak, then tap it again to finish.');
         setState(() => _voiceStatus = prompt);
+        debugPrint('VOICEMATE: In-chat compose command recognized.');
         await _speakAutomatically(prompt);
         return;
       }
 
       final backCommand = value == 'back' ||
           value == 'go back' ||
+          value == 'return' ||
+          value == 'previous page' ||
+          value == 'previous screen' ||
+          value == 'go to previous page' ||
+          value == 'return to previous page' ||
           value == 'close chat' ||
           compact == 'ተመለስ' ||
           compact == 'ወደኋላ' ||
-          compact.contains('ወደኋላተመለስ');
+          compact.contains('ወደኋላተመለስ') ||
+          compact.contains('ወደቀድሞውገጽተመለስ') ||
+          compact.contains('ውይይቱንዝጋ');
       if (backCommand) {
         await _stopReading();
-        if (mounted) Navigator.of(context).pop();
+
+        if (!mounted) return;
+
+        final response =
+            _am ? 'ወደ ቀድሞው ገጽ እመለሳለሁ።' : 'I am returning to the previous page.';
+
+        try {
+          await _speakAutomatically(response);
+        } catch (_) {
+          // Continue navigation even if speech fails.
+        }
+
+        if (!mounted) return;
+
+        Navigator.of(context).pop();
         return;
       }
 
@@ -832,15 +2200,10 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           compact.contains('እርዳታ');
       if (helpCommand) {
         final help = _am
-            ? 'መልዕክቶችን አንብብ፣ የመጨረሻውን መልዕክት አንብብ፣ መልዕክት ላክ፣ መልስ ስጥ፣ አረጋግጥ፣ ሰርዝ፣ አቁም ወይም ተመለስ ይበሉ።'
-            : 'Say read messages, read the latest message, send message, reply, confirm, cancel, stop reading, or go back.';
+            ? 'መልዕክቶችን አንብብ፣ የመጨረሻውን መልዕክት አንብብ፣ መልዕክት ላክ፣ መልስ ስጥ፣ ድምፅ መልዕክት ለመቅረጽ በስክሪኑ ላይ ተጭነው ይያዙና ሲጨርሱ ይልቀቁ፣ አረጋግጥ፣ ሰርዝ፣ አቁም ወይም ተመለስ ይበሉ።'
+            : 'Say read messages, read the latest message, send message, or reply. To record a voice message, press and hold anywhere in the conversation, then release when finished. Preview it and tap Send. Say confirm, cancel, stop reading, or go back.';
         setState(() => _voiceStatus = help);
         _showMessage(help);
-        try {
-          await _speakAutomatically(help);
-        } catch (error) {
-          _showMessage('Speech playback failed: $error');
-        }
         return;
       }
 
@@ -852,11 +2215,6 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         _voiceStatus = notUnderstood;
       });
       _showMessage(notUnderstood);
-      try {
-        await _speakAutomatically(notUnderstood);
-      } catch (error) {
-        _showMessage('Speech playback failed: $error');
-      }
     } finally {
       _isProcessingVoiceCommand = false;
     }
@@ -879,7 +2237,10 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     try {
       await _speakAutomatically(prompt);
     } catch (error) {
-      _showMessage('Speech playback failed: $error');
+      _showMessage(
+        'Speech playback failed: $error',
+        announce: false,
+      );
     }
   }
 
@@ -908,7 +2269,10 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       try {
         await _speakAutomatically(success);
       } catch (speechError) {
-        _showMessage('Message sent, but speech playback failed: $speechError');
+        _showMessage(
+          'Message sent, but speech playback failed: $speechError',
+          announce: false,
+        );
       }
       if (widget.notificationMode && mounted) {
         await _continueNotificationQueue();
@@ -983,14 +2347,21 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     }
   }
 
-  void _showMessage(String message) {
-    if (!mounted) return;
+  void _showMessage(
+    String message, {
+    bool announce = true,
+  }) {
+    if (!mounted || message.trim().isEmpty) return;
 
     ScaffoldMessenger.of(context)
       ..hideCurrentSnackBar()
       ..showSnackBar(
         SnackBar(content: Text(message)),
       );
+
+    if (announce) {
+      unawaited(_speakAutomatically(message));
+    }
   }
 
   void _reload() {
@@ -1026,7 +2397,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
             tooltip: _isListening
                 ? (_am ? 'ማዳመጥ አቁም' : 'Stop listening')
                 : (_am ? 'በድምፅ ትእዛዝ ይስጡ' : 'Use voice commands'),
-            onPressed: _isInitializingSpeech ? null : _toggleVoiceInput,
+            onPressed: _isInitializingSpeech ? null : _handleVoiceNavigationTap,
             icon: Icon(
               _isInitializingSpeech
                   ? Icons.hourglass_top
@@ -1128,6 +2499,85 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
                     ],
                   ),
                 ),
+              if (_pendingVoicePath != null)
+                Container(
+                  width: double.infinity,
+                  padding: const EdgeInsets.all(10),
+                  margin: const EdgeInsets.only(bottom: 8),
+                  decoration: BoxDecoration(
+                    border: Border.all(
+                        color: Theme.of(context).colorScheme.outline),
+                    borderRadius: BorderRadius.circular(12),
+                  ),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                          _am ? 'የድምፅ መልዕክት ቅድመ እይታ' : 'Voice message preview'),
+                      const SizedBox(height: 6),
+                      Text(_am
+                          ? 'ለ$_pendingVoiceDurationSeconds ሰከንድ ተቀርጿል። ለማዳመጥ ያጫውቱ።'
+                          : 'Recorded for $_pendingVoiceDurationSeconds seconds. Play to preview.'),
+                      const SizedBox(height: 8),
+                      Row(
+                        children: [
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: _previewPendingVoiceMessage,
+                              icon: const Icon(Icons.play_arrow),
+                              label: Text(_am ? 'አጫውት' : 'Preview'),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: OutlinedButton.icon(
+                              onPressed: _isSendingVoiceMessage
+                                  ? null
+                                  : _discardPendingVoiceMessage,
+                              icon: const Icon(Icons.delete_outline),
+                              label: Text(_am ? 'ሰርዝ' : 'Delete'),
+                            ),
+                          ),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: FilledButton.icon(
+                              onPressed: _isSendingVoiceMessage
+                                  ? null
+                                  : _sendPendingVoiceMessage,
+                              icon: _isSendingVoiceMessage
+                                  ? const SizedBox(
+                                      width: 16,
+                                      height: 16,
+                                      child: CircularProgressIndicator(
+                                          strokeWidth: 2))
+                                  : const Icon(Icons.send),
+                              label: Text(_am ? 'ላክ' : 'Send'),
+                            ),
+                          ),
+                        ],
+                      ),
+                      const SizedBox(height: 8),
+                      Align(
+                        alignment: Alignment.centerRight,
+                        child: OutlinedButton.icon(
+                          onPressed:
+                              _isInitializingSpeech || _isProcessingVoiceCommand
+                                  ? null
+                                  : _handleVoiceNavigationTap,
+                          icon: Icon(
+                            _isListening ? Icons.mic : Icons.mic_none,
+                            color: _isListening ? Colors.red : null,
+                          ),
+                          label: Text(
+                            _isListening
+                                ? (_am ? 'ማዳመጥ አቁም' : 'Stop listening')
+                                : (_am ? 'የድምፅ ትእዛዝ' : 'Speak a command'),
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
               Row(
                 children: [
                   Expanded(
@@ -1165,9 +2615,14 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       ),
       body: GestureDetector(
         behavior: HitTestBehavior.translucent,
-        onTap: _isInitializingSpeech || _isProcessingVoiceCommand
+        onTap: _isInitializingSpeech ||
+                _isProcessingVoiceCommand ||
+                _isRecordingVoice
             ? null
-            : _toggleVoiceInput,
+            : _handleVoiceNavigationTap,
+        onLongPressStart: (_) => unawaited(_startHoldVoiceRecording()),
+        onLongPressEnd: (_) => unawaited(_finishHoldVoiceRecording()),
+        onLongPressCancel: () => unawaited(_finishHoldVoiceRecording()),
         child: _isLoading && _messages.isEmpty
             ? const Center(
                 child: CircularProgressIndicator(),
@@ -1238,6 +2693,35 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
                             ),
                           ],
                         ),
+                      if (_isRecordingVoice)
+                        Semantics(
+                          liveRegion: true,
+                          label: _am
+                              ? 'ድምፅ እየቀረጸ ነው። ለማቆም ይልቀቁ።'
+                              : 'Recording voice message. Release to stop.',
+                          child: Container(
+                            width: double.infinity,
+                            margin: const EdgeInsets.fromLTRB(12, 8, 12, 0),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color:
+                                  Theme.of(context).colorScheme.errorContainer,
+                              borderRadius: BorderRadius.circular(12),
+                            ),
+                            child: Row(
+                              children: [
+                                const Icon(Icons.fiber_manual_record,
+                                    color: Colors.red),
+                                const SizedBox(width: 8),
+                                Expanded(
+                                  child: Text(_am
+                                      ? 'ድምፅ እየቀረጽኩ ነው — ለማቆም እጅዎን ይልቀቁ'
+                                      : 'Recording… release your finger to finish'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
                       if (_isSpeaking)
                         Padding(
                           padding: const EdgeInsets.fromLTRB(16, 8, 16, 0),
@@ -1279,7 +2763,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
                                 : colors.surfaceContainerHighest;
 
                             return GestureDetector(
-                              onLongPress: () => _selectReplyTarget(message),
+                              onDoubleTap: () => _selectReplyTarget(message),
                               child: Align(
                                 alignment: outgoing
                                     ? Alignment.centerRight
@@ -1320,17 +2804,91 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
                                                   ),
                                             ),
                                           ),
-                                        Align(
-                                          alignment: Alignment.centerLeft,
-                                          child: SelectableText(
-                                            message.text.isEmpty
-                                                ? '(${message.contentType})'
-                                                : message.text,
-                                            style: Theme.of(context)
-                                                .textTheme
-                                                .bodyLarge,
+                                        if (_isSupportedVisualMedia(message))
+                                          _buildMessageMedia(message),
+                                        if (message.text.trim().isNotEmpty)
+                                          Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: SelectableText(
+                                              message.text,
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodyLarge,
+                                            ),
                                           ),
-                                        ),
+                                        if (!_isSupportedVisualMedia(message) &&
+                                            message.contentType !=
+                                                'messageVoiceNote' &&
+                                            message.text.trim().isEmpty)
+                                          Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: Text(
+                                              '(${message.contentType})',
+                                              style: Theme.of(context)
+                                                  .textTheme
+                                                  .bodyLarge,
+                                            ),
+                                          ),
+                                        if (message.contentType ==
+                                            'messageVoiceNote')
+                                          Align(
+                                            alignment: Alignment.centerLeft,
+                                            child: Row(
+                                              mainAxisSize: MainAxisSize.min,
+                                              children: [
+                                                IconButton(
+                                                  tooltip: _downloadingVoiceMessageId ==
+                                                          message.id
+                                                      ? (_am
+                                                          ? 'በማውረድ ላይ'
+                                                          : 'Downloading voice message')
+                                                      : (_playingVoiceMessageId ==
+                                                                  message.id &&
+                                                              _isPlayingVoiceMessage
+                                                          ? (_am
+                                                              ? 'አቁም'
+                                                              : 'Pause voice message')
+                                                          : (_am
+                                                              ? 'የድምፅ መልዕክት አጫውት'
+                                                              : 'Play voice message')),
+                                                  onPressed:
+                                                      _downloadingVoiceMessageId !=
+                                                              null
+                                                          ? null
+                                                          : () =>
+                                                              _playVoiceMessage(
+                                                                  message),
+                                                  icon:
+                                                      _downloadingVoiceMessageId ==
+                                                              message.id
+                                                          ? const SizedBox(
+                                                              width: 22,
+                                                              height: 22,
+                                                              child:
+                                                                  CircularProgressIndicator(
+                                                                      strokeWidth:
+                                                                          2),
+                                                            )
+                                                          : Icon(
+                                                              _playingVoiceMessageId ==
+                                                                          message
+                                                                              .id &&
+                                                                      _isPlayingVoiceMessage
+                                                                  ? Icons
+                                                                      .pause_circle_filled
+                                                                  : Icons
+                                                                      .play_circle_fill,
+                                                              size: 30,
+                                                            ),
+                                                ),
+                                                Text(
+                                                  _am
+                                                      ? 'የድምፅ መልዕክት'
+                                                      : 'Voice message',
+                                                ),
+                                              ],
+                                            ),
+                                          ),
                                         if (_timeLabel(message.date).isNotEmpty)
                                           Padding(
                                             padding:
@@ -1359,11 +2917,14 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
   @override
   void dispose() {
+    _incomingVoiceReplyTimer?.cancel();
     unawaited(_messagesSubscription?.cancel());
     unawaited(_speech.stop());
     unawaited(_tts.stop());
     unawaited(_audioPlayer.dispose());
+    unawaited(_voiceRecorder.dispose());
     _messageController.dispose();
+    unawaited(_textRecognizer.close());
 
     super.dispose();
   }

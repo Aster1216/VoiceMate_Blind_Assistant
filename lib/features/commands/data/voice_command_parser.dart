@@ -8,7 +8,11 @@ class VoiceCommandParser {
 
     if (normalized.isEmpty) return _unknown();
 
-    // English: open chat with Aster
+    // -----------------------------------------------------------------------
+    // OPEN CHAT — ENGLISH
+    // -----------------------------------------------------------------------
+
+    // Example: open chat with Aster
     final englishWith = RegExp(
       r"^open\s+(?:the\s+)?chat\s+with\s+(.+)$",
       caseSensitive: false,
@@ -18,7 +22,7 @@ class VoiceCommandParser {
       return _namedChat(englishWith.group(1)!, 'en', 0.95);
     }
 
-    // English: open Aster's chat / open Aster chat
+    // Example: open Aster's chat
     final englishPossessive = RegExp(
       r"^open\s+(.+?)['’]s\s+(?:chat|conversation)$",
       caseSensitive: false,
@@ -28,6 +32,7 @@ class VoiceCommandParser {
       return _namedChat(englishPossessive.group(1)!, 'en', 0.95);
     }
 
+    // Example: open Aster chat
     final englishSimple = RegExp(
       r"^open\s+(?:the\s+)?(.+?)\s+(?:chat|conversation)$",
       caseSensitive: false,
@@ -37,10 +42,15 @@ class VoiceCommandParser {
       return _namedChat(englishSimple.group(1)!, 'en', 0.95);
     }
 
-    // Amharic:
+    // -----------------------------------------------------------------------
+    // OPEN CHAT — AMHARIC
+    // -----------------------------------------------------------------------
+
+    // Examples:
     // የAsterን ቻት ክፈት
     // የAster ቻት ክፈት
     // የAsterን ውይይት ክፈት
+
     final amharicOpenChat = RegExp(
       r'^የ(.+?)(?:ን)?\s+(?:ቻት|ውይይት|መል[ዕእ]ክት)\s+ክፈት$',
     ).firstMatch(normalized);
@@ -53,7 +63,10 @@ class VoiceCommandParser {
       }
     }
 
-    // English commands
+    // -----------------------------------------------------------------------
+    // ENGLISH COMMANDS
+    // -----------------------------------------------------------------------
+
     if (_matches(normalized, [
       'help',
       'help me',
@@ -62,11 +75,17 @@ class VoiceCommandParser {
       return _command(VoiceIntent.help, 'en', 0.98);
     }
 
-    if (_matches(normalized, ['cancel', 'cancel that'])) {
+    if (_matches(normalized, [
+      'cancel',
+      'cancel that',
+    ])) {
       return _command(VoiceIntent.cancel, 'en', 0.98);
     }
 
-    if (_matches(normalized, ['stop', 'stop listening'])) {
+    if (_matches(normalized, [
+      'stop',
+      'stop listening',
+    ])) {
       return _command(VoiceIntent.stop, 'en', 0.98);
     }
 
@@ -78,10 +97,46 @@ class VoiceCommandParser {
       return _command(VoiceIntent.repeat, 'en', 0.98);
     }
 
+    // -----------------------------------------------------------------------
+    // RETURN TO HOME PAGE — ENGLISH
+    // -----------------------------------------------------------------------
+
+    if (_matches(normalized, [
+      'go home',
+      'return',
+      'return home',
+      'return to home',
+      'return to the home page',
+      'return to home page',
+      'go to home',
+      'go to the home page',
+      'back',
+      'go back',
+      'back to home',
+      'back to the home page',
+      'home',
+      'home page',
+      'open home',
+      'open home page',
+      'go back home',
+    ])) {
+      return _command(VoiceIntent.goHome, 'en', 0.95);
+    }
+
+    // -----------------------------------------------------------------------
+    // UNREAD MESSAGES — ENGLISH
+    // -----------------------------------------------------------------------
+
     if (_matches(normalized, [
       'read unread messages',
       'read my unread messages',
       'show unread messages',
+      'open unread',
+      'open unread page',
+      'show unread',
+      'unread page',
+      'unread messages',
+      'my unread messages',
     ])) {
       return _command(VoiceIntent.readUnreadMessages, 'en', 0.95);
     }
@@ -111,26 +166,65 @@ class VoiceCommandParser {
       return _command(VoiceIntent.listChats, 'en', 0.95);
     }
 
-    // Amharic commands
-    if (_containsAny(normalized, ['እርዳኝ', 'እገዛ'])) {
+    // -----------------------------------------------------------------------
+    // AMHARIC COMMANDS
+    // -----------------------------------------------------------------------
+
+    if (_containsAny(normalized, [
+      'እርዳኝ',
+      'እገዛ',
+    ])) {
       return _command(VoiceIntent.help, 'am', 0.95);
     }
 
-    if (_containsAny(normalized, ['ሰርዝ', 'ይቅር'])) {
+    if (_containsAny(normalized, [
+      'ሰርዝ',
+      'ይቅር',
+    ])) {
       return _command(VoiceIntent.cancel, 'am', 0.90);
     }
 
-    if (_containsAny(normalized, ['አቁም', 'ማዳመጥ አቁም'])) {
+    if (_containsAny(normalized, [
+      'አቁም',
+      'ማዳመጥ አቁም',
+    ])) {
       return _command(VoiceIntent.stop, 'am', 0.90);
     }
 
-    if (_containsAny(normalized, ['ድገም', 'እንደገና ተናገር'])) {
+    if (_containsAny(normalized, [
+      'ድገም',
+      'እንደገና ተናገር',
+    ])) {
       return _command(VoiceIntent.repeat, 'am', 0.90);
     }
 
+    // -----------------------------------------------------------------------
+    // RETURN TO HOME PAGE — AMHARIC
+    // -----------------------------------------------------------------------
+
     if (_containsAny(normalized, [
-      'ያልተነበቡ',
+      'ወደ ቤት ተመለስ',
+      'ወደ መነሻ ገጽ ተመለስ',
+      'ወደ መነሻ ገጽ ሂድ',
+      'ወደ መነሻ ተመለስ',
+      'ወደ ቤት ሂድ',
+      'መነሻ ገጽ',
+      'መነሻ',
+      'ተመለስ',
+    ])) {
+      return _command(VoiceIntent.goHome, 'am', 0.95);
+    }
+
+    // -----------------------------------------------------------------------
+    // UNREAD MESSAGES — AMHARIC
+    // -----------------------------------------------------------------------
+
+    if (_containsAny(normalized, [
+      'ያልተነበቡ መልዕክቶችን ክፈት',
+      'ያልተነበቡ መልእክቶችን ክፈት',
       'ያልተነበቡ መልዕክቶች',
+      'ያልተነበቡ መልእክቶች',
+      'ያልተነበቡ',
     ])) {
       return _command(VoiceIntent.readUnreadMessages, 'am', 0.90);
     }
@@ -157,8 +251,11 @@ class VoiceCommandParser {
       return _command(VoiceIntent.listChats, 'am', 0.90);
     }
 
-    // English send:
-    // send message to Abel: I will call you
+    // -----------------------------------------------------------------------
+    // ENGLISH SEND
+    // Example: send message to Abel: I will call you
+    // -----------------------------------------------------------------------
+
     final englishSend = RegExp(
       r'^(?:send|message)\s+(?:a\s+)?message\s+to\s+(.+?)\s*:\s*(.+)$',
       caseSensitive: false,
@@ -174,8 +271,11 @@ class VoiceCommandParser {
       );
     }
 
-    // Amharic send:
-    // ለአቤል መልዕክት ላክ፡ ደህና ነህ?
+    // -----------------------------------------------------------------------
+    // AMHARIC SEND
+    // Example: ለአቤል መልዕክት ላክ፡ ደህና ነህ?
+    // -----------------------------------------------------------------------
+
     final amharicSend = RegExp(
       r'^ለ(.+?)\s+መል[ዕእ]ክት\s+ላክ\s*[፡:]\s*(.+)$',
     ).firstMatch(text);
@@ -199,9 +299,9 @@ class VoiceCommandParser {
     double confidence,
   ) {
     final name = rawName.trim().replaceAll(
-      RegExp(r"^['’]|['’]$"),
-      '',
-    );
+          RegExp(r"^['’]|['’]$"),
+          '',
+        );
 
     return VoiceCommand(
       intent: VoiceIntent.readChat,

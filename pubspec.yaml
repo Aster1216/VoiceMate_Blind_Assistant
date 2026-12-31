@@ -14,17 +14,26 @@ dependencies:
     sdk: flutter
   flutter_secure_storage: ^11.2.0
   flutter_tts: ^4.2.5
+  google_mlkit_text_recognition: ^1.0.3
   handy_tdlib_next: ^2.3.16
   http: ^1.6.0
   intl: any
   path_provider: ^2.1.6
   record: ^7.2.0
   speech_to_text: ^7.5.0
+  tesseract_ocr: ^0.6.0
 
 dev_dependencies:
   flutter_test:
     sdk: flutter
   flutter_lints: ^5.0.0
 
+
+  
 flutter:
   uses-material-design: true
+
+  assets:
+    - assets/tessdata_config.json
+    - assets/tessdata/amh.traineddata
+    - assets/tessdata/eng.traineddata

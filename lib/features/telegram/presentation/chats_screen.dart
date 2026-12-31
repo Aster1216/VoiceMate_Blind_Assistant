@@ -1,4 +1,3 @@
-
 import 'package:flutter/material.dart';
 
 import '../../../core/localization/app_language.dart';
@@ -25,8 +24,7 @@ class ChatsScreen extends StatefulWidget {
 }
 
 class _ChatsScreenState extends State<ChatsScreen> {
-  final TextEditingController _searchController =
-      TextEditingController();
+  final TextEditingController _searchController = TextEditingController();
 
   String _searchQuery = '';
 
@@ -76,9 +74,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                   });
                 },
                 decoration: InputDecoration(
-                  hintText: _am
-                      ? 'ውይይት ፈልግ...'
-                      : 'Search conversations...',
+                  hintText: _am ? 'ውይይት ፈልግ...' : 'Search conversations...',
                   prefixIcon: const Icon(Icons.search),
                   suffixIcon: _searchQuery.isEmpty
                       ? null
@@ -108,9 +104,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                   onPressed: () => widget.onVoiceSelect(),
                   icon: const Icon(Icons.mic),
                   label: Text(
-                    _am
-                        ? 'በድምፅ ውይይት ይምረጡ'
-                        : 'Choose a chat by voice',
+                    _am ? 'በድምፅ ውይይት ይምረጡ' : 'Choose a chat by voice',
                   ),
                 ),
               ),
@@ -131,28 +125,24 @@ class _ChatsScreenState extends State<ChatsScreen> {
                   : RefreshIndicator(
                       onRefresh: widget.onRefresh,
                       child: ListView.separated(
-                        physics:
-                            const AlwaysScrollableScrollPhysics(),
+                        physics: const AlwaysScrollableScrollPhysics(),
                         itemCount: chats.length,
-                        separatorBuilder: (_, __) =>
-                            const Divider(height: 1),
+                        separatorBuilder: (_, __) => const Divider(height: 1),
                         itemBuilder: (context, index) {
                           final chat = chats[index];
 
                           final type = chat.rawData['type'];
-                          final isGroup = type is Map &&
-                              type['@type'] == 'chatTypeGroup';
+                          final isGroup =
+                              type is Map && type['@type'] == 'chatTypeGroup';
 
-                          final subtitle =
-                              chat.lastMessageText.isNotEmpty
-                                  ? chat.lastMessageText
-                                  : (_am
-                                      ? 'የቅርብ ጊዜ መልዕክት የለም'
-                                      : 'No recent message');
+                          final subtitle = chat.lastMessageText.isNotEmpty
+                              ? chat.lastMessageText
+                              : (_am
+                                  ? 'የቅርብ ጊዜ መልዕክት የለም'
+                                  : 'No recent message');
 
                           return ListTile(
-                            contentPadding:
-                                const EdgeInsets.symmetric(
+                            contentPadding: const EdgeInsets.symmetric(
                               horizontal: 16,
                               vertical: 6,
                             ),
@@ -161,9 +151,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                                   .colorScheme
                                   .primaryContainer,
                               child: Icon(
-                                isGroup
-                                    ? Icons.groups
-                                    : Icons.person,
+                                isGroup ? Icons.groups : Icons.person,
                                 color: Theme.of(context)
                                     .colorScheme
                                     .onPrimaryContainer,
@@ -197,8 +185,7 @@ class _ChatsScreenState extends State<ChatsScreen> {
                                 : const Icon(
                                     Icons.chevron_right,
                                   ),
-                            onTap: () =>
-                                widget.onChatSelected(chat),
+                            onTap: () => widget.onChatSelected(chat),
                           );
                         },
                       ),

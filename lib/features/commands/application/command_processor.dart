@@ -1,4 +1,3 @@
-
 import '../data/voice_command_parser.dart';
 import '../domain/voice_command.dart';
 
@@ -66,8 +65,7 @@ class CommandProcessor {
       return CommandProcessingResult(
         status: CommandStatus.confirmationRequired,
         command: command,
-        message:
-            'You are about to send this message to $recipient: '
+        message: 'You are about to send this message to $recipient: '
             '$message. Please confirm before sending.',
       );
     }

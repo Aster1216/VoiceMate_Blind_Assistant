@@ -18,10 +18,14 @@ class MockTelegramClient implements TelegramClient {
   Future<List<TelegramChat>> getChats() async => const [];
 
   @override
-  Future<List<TelegramMessage>> getLatestMessages(int chatId, {int limit = 10}) async => const [];
+  Future<List<TelegramMessage>> getLatestMessages(int chatId,
+          {int limit = 10}) async =>
+      const [];
 
   @override
-  Future<void> sendTextMessage({required int chatId, required String text}) async {
-    throw UnimplementedError('Real message sending is unavailable until TDLib is integrated.');
+  Future<void> sendTextMessage(
+      {required int chatId, required String text}) async {
+    throw UnimplementedError(
+        'Real message sending is unavailable until TDLib is integrated.');
   }
 }

@@ -1,4 +1,3 @@
-
 abstract interface class TelegramClient {
   Future<bool> get isAuthorized;
 
