@@ -62,6 +62,27 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _awaitingTelegramLogoutConfirmation = false;
   bool _awaitingMessageRecipient = false;
   bool _awaitingVoiceMessageRecipient = false;
+
+  // Voice-driven Telegram contact creation.
+  bool _awaitingNewContactFirstName = false;
+  bool _awaitingNewContactLastName = false;
+  bool _awaitingNewContactPhone = false;
+  bool _awaitingNewContactConfirmation = false;
+  bool _isContactVoiceEntry = false;
+
+  String _newContactFirstName = '';
+  String _newContactPhone = '';
+
+  // Shared fields for the Settings contact form and voice workflow.
+  final TextEditingController _voiceContactFirstNameController =
+      TextEditingController();
+  final TextEditingController _voiceContactLastNameController =
+      TextEditingController();
+  final TextEditingController _voiceContactPhoneController =
+      TextEditingController();
+
+  final ValueNotifier<String> _contactDialogVoiceAction =
+      ValueNotifier<String>('');
   List<TelegramChat> _pendingContactChoices = <TelegramChat>[];
   bool _awaitingContactChoice = false;
   bool _contactChoiceStartsComposing = false;
@@ -1572,7 +1593,23 @@ class _HomeScreenState extends State<HomeScreen> {
     Navigator.of(context).pop();
   }
 
-  void _openSettingsPage() {
+  Future<List<TelegramContact>> _loadTelegramContacts() {
+    return _telegramService.getContacts();
+  }
+
+  Future<void> _addTelegramContact({
+    required String firstName,
+    String lastName = '',
+    required String phoneNumber,
+  }) {
+    return _telegramService.addContact(
+      firstName: firstName,
+      lastName: lastName,
+      phoneNumber: phoneNumber,
+    );
+  }
+
+  void _openSettingsPage({bool openAddContact = false}) {
     Navigator.of(context).push(
       MaterialPageRoute<void>(
         builder: (_) => _VoiceMateSettingsPage(
@@ -1583,14 +1620,28 @@ class _HomeScreenState extends State<HomeScreen> {
           },
           onMicPressed: () =>
               _beginPageVoiceNavigation(page: _VoiceMatePage.settings),
+          onContactMicPressed: _beginContactVoiceEntry,
+          onContactWorkflowFinished: _cancelNewContactWorkflow,
           isTelegramConnected: _telegramConnected,
           onLogout: _logoutTelegram,
+          onLoadContacts: _loadTelegramContacts,
+          onAddContact: _addTelegramContact,
+          voiceContactFirstNameController: _voiceContactFirstNameController,
+          voiceContactLastNameController: _voiceContactLastNameController,
+          voiceContactPhoneController: _voiceContactPhoneController,
+          contactDialogVoiceAction: _contactDialogVoiceAction,
+          onAnnounce: _speakResponse,
+          openAddContactOnStart: openAddContact,
         ),
       ),
     );
-    Future<void>.delayed(const Duration(milliseconds: 450), () {
-      if (mounted) _announcePageVoiceNavigation(_VoiceMatePage.settings);
-    });
+    if (!openAddContact) {
+      Future<void>.delayed(const Duration(milliseconds: 450), () {
+        if (mounted) {
+          _announcePageVoiceNavigation(_VoiceMatePage.settings);
+        }
+      });
+    }
   }
 
   String _pageVoicePrompt(_VoiceMatePage page) {
@@ -1664,6 +1715,96 @@ class _HomeScreenState extends State<HomeScreen> {
     await _toggleListening();
   }
 
+  Future<void> _beginContactVoiceEntry() async {
+    if (_isInitializing || _isProcessingResult) return;
+
+    // If a recording is already active, stop it and process
+    // the current contact step.
+    if (_isListening) {
+      await _toggleListening();
+      return;
+    }
+
+    await _stopResponseSpeech();
+
+    if (!mounted || _isInitializing || _isListening) return;
+
+    // Contact speech must never be treated as Home navigation.
+    _isContactVoiceEntry = true;
+    _listeningForNavigation = false;
+    _voicePageContext = null;
+    _pendingNavigationPage = null;
+    _recognizedText = '';
+
+    await Future<void>.delayed(
+      const Duration(milliseconds: 250),
+    );
+
+    if (!mounted || _isInitializing || _isListening) return;
+
+    await _toggleListening();
+  }
+
+  Future<void> _cancelNewContactWorkflow() async {
+    final wasContactActive = _isContactVoiceEntry ||
+        _awaitingNewContactFirstName ||
+        _awaitingNewContactLastName ||
+        _awaitingNewContactPhone ||
+        _awaitingNewContactConfirmation;
+
+    // Disable the contact workflow before awaiting anything.
+    _awaitingNewContactFirstName = false;
+    _awaitingNewContactLastName = false;
+    _awaitingNewContactPhone = false;
+    _awaitingNewContactConfirmation = false;
+    _isContactVoiceEntry = false;
+
+    _newContactFirstName = '';
+    _newContactPhone = '';
+
+    _voiceContactFirstNameController.clear();
+    _voiceContactLastNameController.clear();
+    _voiceContactPhoneController.clear();
+
+    // Clear navigation state so contact speech cannot become a command.
+    _listeningForNavigation = false;
+    _voicePageContext = null;
+    _pendingNavigationPage = null;
+    _recognizedText = '';
+
+    // Close the Add Contact dialog.
+    _contactDialogVoiceAction.value = 'cancel';
+
+    // Stop any ongoing spoken instructions.
+    await _stopResponseSpeech();
+
+    // Stop and discard any unfinished recording.
+    if (_isListening || _isInitializing) {
+      try {
+        if (_usingAmharicBackend) {
+          await _amharicSpeechApi.stopAndTranscribe();
+        } else {
+          await _speech.cancel();
+        }
+      } catch (_) {
+        // Continue cleanup even if stopping speech fails.
+      }
+    }
+
+    if (!mounted) return;
+
+    setState(() {
+      _isListening = false;
+      _isInitializing = false;
+
+      if (wasContactActive) {
+        _statusMessage = _am
+            ? 'የእውቂያ መመዝገብ ተሰርዟል።'
+            : 'Adding the contact has been cancelled.';
+      }
+    });
+  }
+
   Future<void> _handlePageVoiceCommand(
     _VoiceMatePage page,
     String spokenText,
@@ -1675,6 +1816,10 @@ class _HomeScreenState extends State<HomeScreen> {
     if (RegExp(r'\b(go )?home\b|\bback\b').hasMatch(value) ||
         compact.contains('መነሻ') ||
         compact.contains('ተመለስ')) {
+      await _cancelNewContactWorkflow();
+
+      if (!mounted) return;
+
       Navigator.of(context).popUntil((route) => route.isFirst);
       _setStatus(_am ? 'ወደ መነሻ ገጽ ተመልሰዋል።' : 'Returned to Home.');
       return;
@@ -2160,16 +2305,27 @@ class _HomeScreenState extends State<HomeScreen> {
           'ቻነሎች',
         ].any(compact.contains);
 
-    final asksForContacts =
-        RegExp(r'\b(contacts?|people|my contacts)\b').hasMatch(normalized) ||
-            [
-              'እውቂያዎች',
-              'እውቂያ',
-              'እውቂያዎቼ',
-              'ኮንታክቶች',
-              'ኮንታክት',
-              'ሰዎች',
-            ].any(compact.contains);
+    final asksForContacts = RegExp(
+          r'\b(open|show|display|list)\s+(my\s+)?contacts?\b'
+          r'|\b(go|navigate)\s+to\s+(my\s+)?contacts?\b',
+        ).hasMatch(normalized) ||
+        [
+          // Amharic: open/show/list contacts
+          'እውቂያዎቼንክፈት',
+          'እውቂያዎችንክፈት',
+          'እውቂያክፈት',
+          'እውቂያዎቼንአሳይ',
+          'እውቂያዎችንአሳይ',
+          'የእኔንእውቂያዎችአሳይ',
+          'እውቂያዎቼንዘርዝር',
+          'እውቂያዎችንዘርዝር',
+          'ኮንታክቶቼንዘርዝር',
+
+          // Amharic: go to contacts
+          'ወደእውቂያዎችሂድ',
+          'ወደእውቂያዎቼሂድ',
+          'ወደእውቂያገጽሂድ',
+        ].any(compact.contains);
 
     final asksForSettings =
         RegExp(r'\b(settings?|preferences)\b').hasMatch(normalized) ||
@@ -2887,14 +3043,17 @@ class _HomeScreenState extends State<HomeScreen> {
               // Some Android recognition services report completion through
               // onStatus without a finalResult callback.
               final captured = _recognizedText.trim();
-              if (_listeningForNavigation && captured.isNotEmpty) {
+
+              if (_isContactVoiceEntry &&
+                  captured.isNotEmpty &&
+                  !_isProcessingResult) {
+                unawaited(_processRecognizedText(captured));
+              } else if (_listeningForNavigation && captured.isNotEmpty) {
                 setState(() {
                   _statusMessage = _am
                       ? 'ንግግርዎ ተይዟል። ለማጠናቀቅ የድምፅ ቁልፉን ይንኩ።'
                       : 'Speech captured. Tap Voice Navigation to finish and submit.';
                 });
-              } else if (captured.isNotEmpty && !_isProcessingResult) {
-                unawaited(_processRecognizedText(captured));
               }
             }
           },
@@ -2946,7 +3105,8 @@ class _HomeScreenState extends State<HomeScreen> {
             _recognizedText = result.recognizedWords;
           });
 
-          if (result.finalResult && !_listeningForNavigation) {
+          if (result.finalResult &&
+              (_isContactVoiceEntry || !_listeningForNavigation)) {
             unawaited(_processRecognizedText(result.recognizedWords));
           }
         },
@@ -2954,12 +3114,16 @@ class _HomeScreenState extends State<HomeScreen> {
           localeId: locale.localeId,
           partialResults: true,
           cancelOnError: true,
-          listenFor: _listeningForNavigation
-              ? const Duration(seconds: 60)
-              : const Duration(seconds: 15),
-          pauseFor: _listeningForNavigation
+          listenFor: _isContactVoiceEntry
               ? const Duration(seconds: 20)
-              : const Duration(seconds: 4),
+              : _listeningForNavigation
+                  ? const Duration(seconds: 60)
+                  : const Duration(seconds: 15),
+          pauseFor: _isContactVoiceEntry
+              ? const Duration(seconds: 2)
+              : _listeningForNavigation
+                  ? const Duration(seconds: 20)
+                  : const Duration(seconds: 4),
           listenMode: ListenMode.dictation,
         ),
       );
@@ -3023,6 +3187,354 @@ class _HomeScreenState extends State<HomeScreen> {
     ).firstMatch(value);
     if (amharic != null) return amharic.group(1)?.trim();
     return null;
+  }
+
+  String _normalizeSpokenPhoneNumber(String spokenText) {
+    const digitWords = <String, String>{
+      // English digits
+      'zero': '0',
+      'oh': '0',
+      'one': '1',
+      'two': '2',
+      'three': '3',
+      'four': '4',
+      'five': '5',
+      'six': '6',
+      'seven': '7',
+      'eight': '8',
+      'nine': '9',
+
+      // Amharic digits
+      'ዜሮ': '0',
+      'አንድ': '1',
+      'ሁለት': '2',
+      'ሶስት': '3',
+      'ሦስት': '3',
+      'አራት': '4',
+      'አምስት': '5',
+      'ስድስት': '6',
+      'ሰባት': '7',
+      'ስምንት': '8',
+      'ዘጠኝ': '9',
+    };
+
+    final normalized = spokenText
+        .toLowerCase()
+        .replaceAll('plus', ' plus ')
+        .replaceAll('ፕላስ', ' plus ')
+        .replaceAll('ሲደመር', ' plus ')
+        .replaceAll(RegExp(r'[,፣።፡፦;:()\-]'), ' ');
+
+    final result = StringBuffer();
+
+    for (final token in normalized.split(RegExp(r'\s+'))) {
+      if (token.isEmpty) continue;
+
+      if (token == 'plus') {
+        if (result.isEmpty) result.write('+');
+        continue;
+      }
+
+      final digit = digitWords[token];
+
+      if (digit != null) {
+        result.write(digit);
+      } else if (RegExp(r'^\d+$').hasMatch(token)) {
+        result.write(token);
+      }
+    }
+
+    return result.toString();
+  }
+
+  String _phoneNumberForSpeech(String phone, {required bool isAmharic}) {
+    final digits = phone.replaceFirst('+', '').split('').join(' ');
+
+    return isAmharic ? 'ፕላስ $digits' : 'plus $digits';
+  }
+
+  Future<bool> _handleNewContactUtterance(
+    String text,
+    String normalizedCommand,
+    String compactCommand,
+  ) async {
+    const englishAddCommands = {
+      'add contact',
+      'add a contact',
+      'add contacts',
+      'save contact',
+      'save a contact',
+      'register contact',
+      'new contact',
+      'create contact',
+      'create a contact',
+    };
+
+    const amharicAddCommands = {
+      'ኮንታክትአድርግ',
+      'ኮንታክትመዝግብ',
+      'ሰውመዝግብ',
+      'እውቂያጻፍ',
+      'ኮንታክትጻፍ',
+    };
+
+    final isEnglishAdd = englishAddCommands.contains(normalizedCommand);
+    final isAmharicAdd = amharicAddCommands.contains(compactCommand);
+
+    final isWaitingForContact = _awaitingNewContactFirstName ||
+        _awaitingNewContactLastName ||
+        _awaitingNewContactPhone ||
+        _awaitingNewContactConfirmation;
+
+    // Only recognize cancellation and navigation while the contact workflow is active.
+    if (isWaitingForContact) {
+      final wantsToGoHome = RegExp(
+            r'\b(?:go\s+(?:to\s+)?home|home|go\s+back|back|return\s+home|take\s+me\s+home)\b',
+          ).hasMatch(normalizedCommand) ||
+          compactCommand.contains('መነሻ') ||
+          compactCommand.contains('ተመለስ');
+
+      if (wantsToGoHome) {
+        await _cancelNewContactWorkflow();
+
+        // Close the Add Contact dialog through its own dialog context.
+        _contactDialogVoiceAction.value = 'cancel';
+
+        if (mounted) {
+          _setStatus(
+            _am ? 'ወደ መነሻ ገጽ ተመልሰዋል።' : 'Returning to Home.',
+          );
+        }
+
+        return true;
+      }
+
+      final isAmharic = _responseLanguage == 'am';
+
+      final cancelCommands = {
+        'cancel',
+        'stop',
+        'no',
+        'nope',
+        'never mind',
+        'nevermind',
+        'ይቅር',
+        'አይ',
+        'አይደለም',
+        'አቁም',
+        'ተወው',
+        'አትጨምር',
+      };
+
+      if (cancelCommands.contains(normalizedCommand) ||
+          cancelCommands.contains(compactCommand)) {
+        await _cancelNewContactWorkflow();
+
+        // Ask the open dialog to close. Its result handler returns to Home.
+        _contactDialogVoiceAction.value = 'cancel';
+
+        await _speakResponse(
+          isAmharic
+              ? 'የኮንታክት መመዝገብ ተሰርዟል።'
+              : 'Adding the contact has been cancelled.',
+        );
+
+        return true;
+      }
+
+      // Step 1: Collect the first name.
+      if (_awaitingNewContactFirstName) {
+        final firstName = text.trim();
+
+        if (firstName.isEmpty) {
+          await _speakResponse(
+            isAmharic
+                ? 'እባክዎ የኮንታክቱን ስም ይናገሩ።'
+                : 'Please say the contact first name.',
+          );
+          return true;
+        }
+
+        _newContactFirstName = firstName;
+        _voiceContactFirstNameController.text = firstName;
+
+        _awaitingNewContactFirstName = false;
+        _awaitingNewContactLastName = true;
+
+        await _speakResponse(
+          isAmharic
+              ? 'አሁን የአያት ስም ይናገሩ። ከሌለ ዝለል ይበሉ።'
+              : 'Now say the last name. If there is no last name, say skip.',
+        );
+        return true;
+      }
+
+      // Step 2: Collect the optional last name.
+      if (_awaitingNewContactLastName) {
+        final lastName = text.trim().toLowerCase();
+
+        const skipCommands = {
+          'skip',
+          'no last name',
+          'none',
+          'next',
+          'ዝለል',
+          'የለም',
+          'የለኝም',
+        };
+
+        final shouldSkip = skipCommands.contains(lastName);
+
+        _voiceContactLastNameController.text = shouldSkip ? '' : text.trim();
+
+        _awaitingNewContactLastName = false;
+        _awaitingNewContactPhone = true;
+
+        await _speakResponse(
+          isAmharic
+              ? 'አሁን የስልክ ቁጥሩን ከአገር መለያ ጋር ይናገሩ። ሲደመር ወይም ፕላስ ብለው መጀመር ይችላሉ።'
+              : 'Now say the phone number, including the country code. You can say plus before the number.',
+        );
+        return true;
+      }
+
+      // Step 2: Collect and validate the international phone number.
+      if (_awaitingNewContactPhone) {
+        final phone = _normalizeSpokenPhoneNumber(text);
+
+        if (!RegExp(r'^\+[1-9]\d{7,14}$').hasMatch(phone)) {
+          await _speakResponse(
+            isAmharic
+                ? 'የስልክ ቁጥሩ ትክክል አይደለም። እባክዎ ከፕላስ ምልክትና ከአገር መለያ ጋር እንደገና ይናገሩ።'
+                : 'That phone number is not valid. Please say it again, starting with the plus sign and country code.',
+          );
+          return true;
+        }
+
+        _newContactPhone = phone;
+        _voiceContactPhoneController.text = phone;
+        _awaitingNewContactPhone = false;
+        _awaitingNewContactConfirmation = true;
+
+        final fullName = [
+          _newContactFirstName,
+          _voiceContactLastNameController.text.trim(),
+        ].where((part) => part.isNotEmpty).join(' ');
+
+        final phoneForSpeech = _phoneNumberForSpeech(
+          _newContactPhone,
+          isAmharic: isAmharic,
+        );
+
+        await _speakResponse(
+          isAmharic
+              ? 'ኮንታክቱን ልመዝግብ? ስም፦ $fullName። ስልክ ቁጥር፦ $phoneForSpeech። ለማረጋገጥ እሺ ወይም አዎ ይበሉ። ለመሰረዝ አይ ወይም ይቅር ይበሉ።'
+              : 'Should I save this contact? Name: $fullName. Phone number: $phoneForSpeech. Say yes, okay, or confirm to save. Say no or cancel to stop.',
+        );
+        return true;
+      }
+
+      // Step 3: Confirm before adding the contact to Telegram.
+      if (_awaitingNewContactConfirmation) {
+        final yesCommands = {
+          'yes',
+          'yeah',
+          'yep',
+          'yup',
+          'ok',
+          'okay',
+          'sure',
+          'confirm',
+          'do it',
+          'go ahead',
+          'እሺ',
+          'አዎ',
+          'አው',
+          'አዎን',
+          'እሺአድርግ',
+          'አድርግ',
+        };
+
+        final confirmed = yesCommands.contains(normalizedCommand) ||
+            yesCommands.contains(compactCommand);
+
+        if (!confirmed) {
+          await _speakResponse(
+            isAmharic
+                ? 'እባክዎ ለማረጋገጥ እሺ ወይም አዎ፣ ለመሰረዝ ደግሞ አይ ወይም ይቅር ይበሉ።'
+                : 'Please say yes, okay, or confirm to save, or say no or cancel.',
+          );
+          return true;
+        }
+
+        final firstName = _newContactFirstName;
+        final lastName = _voiceContactLastNameController.text.trim();
+        final phoneNumber = _newContactPhone;
+
+        _awaitingNewContactConfirmation = false;
+
+        try {
+          await _addTelegramContact(
+            firstName: firstName,
+            lastName: lastName,
+            phoneNumber: phoneNumber,
+          );
+
+          final fullName =
+              [firstName, lastName].where((part) => part.isNotEmpty).join(' ');
+
+          await _speakResponse(
+            isAmharic
+                ? 'ኮንታክቱ $fullName በተሳካ ሁኔታ ተመዝግቧል።'
+                : 'The contact $fullName was added successfully.',
+          );
+
+          _newContactFirstName = '';
+          _newContactPhone = '';
+          _voiceContactLastNameController.clear();
+        } catch (error) {
+          _newContactFirstName = '';
+          _newContactPhone = '';
+
+          await _speakResponse(
+            isAmharic
+                ? 'ኮንታክቱን መመዝገብ አልተሳካም። እባክዎ የቴሌግራም ግንኙነትዎን ያረጋግጡ።'
+                : 'I could not add the contact. Please check your Telegram connection and try again.',
+          );
+        }
+
+        return true;
+      }
+    }
+
+    // Start a new contact workflow.
+    if (isEnglishAdd || isAmharicAdd) {
+      _responseLanguage = isAmharicAdd ? 'am' : 'en';
+
+      if (!_telegramConnected) {
+        await _speakResponse(
+          isAmharicAdd
+              ? 'እባክዎ መጀመሪያ ቴሌግራምን ያገናኙ።'
+              : 'Please connect Telegram before adding a contact.',
+        );
+        return true;
+      }
+
+      _newContactFirstName = '';
+      _newContactPhone = '';
+
+      _awaitingNewContactFirstName = true;
+      _awaitingNewContactLastName = false;
+
+      _voiceContactFirstNameController.clear();
+      _voiceContactLastNameController.clear();
+      _voiceContactPhoneController.clear();
+
+      _openSettingsPage(openAddContact: true);
+      return true;
+    }
+
+    return false;
   }
 
   Future<void> _processRecognizedText(String text) async {
@@ -3138,6 +3650,16 @@ class _HomeScreenState extends State<HomeScreen> {
               ? 'ከቴሌግራም መውጣት ይፈልጋሉ? ለማረጋገጥ አዎ፣ ለመሰረዝ አይ ይበሉ።'
               : 'Do you want to log out of Telegram? Say yes to confirm or no to cancel.',
         );
+        return;
+      }
+
+      // Handle the bilingual add-contact conversation before
+      // chat selection and message-recipient processing.
+      if (await _handleNewContactUtterance(
+        text,
+        normalizedCommand,
+        compactCommand,
+      )) {
         return;
       }
 
@@ -3423,6 +3945,9 @@ class _HomeScreenState extends State<HomeScreen> {
           break;
       }
     } finally {
+      if (_isContactVoiceEntry) {
+        _recognizedText = '';
+      }
       _isProcessingResult = false;
     }
   }
@@ -3588,6 +4113,10 @@ class _HomeScreenState extends State<HomeScreen> {
     _unreadAnnouncementTimer?.cancel();
 
     _telegramService.dispose();
+    _voiceContactFirstNameController.dispose();
+    _voiceContactLastNameController.dispose();
+    _voiceContactPhoneController.dispose();
+    _contactDialogVoiceAction.dispose();
     _languageNotifier.dispose();
 
     super.dispose();
@@ -3775,25 +4304,434 @@ class _VoiceMateChatListPageState extends State<_VoiceMateChatListPage> {
 // SETTINGS PAGE
 // -----------------------------------------------------------------------------
 
-class _VoiceMateSettingsPage extends StatelessWidget {
+class _VoiceMateSettingsPage extends StatefulWidget {
   const _VoiceMateSettingsPage({
     required this.languageNotifier,
     required this.onLanguageChanged,
     required this.onMicPressed,
+    required this.onContactMicPressed,
+    required this.onContactWorkflowFinished,
     required this.isTelegramConnected,
     required this.onLogout,
+    required this.onLoadContacts,
+    required this.onAddContact,
+    required this.voiceContactFirstNameController,
+    required this.voiceContactLastNameController,
+    required this.voiceContactPhoneController,
+    required this.contactDialogVoiceAction,
+    required this.onAnnounce,
+    this.openAddContactOnStart = false,
   });
 
   final ValueListenable<AppLanguage> languageNotifier;
   final ValueChanged<AppLanguage> onLanguageChanged;
   final VoidCallback onMicPressed;
+  final VoidCallback onContactMicPressed;
+  final Future<void> Function() onContactWorkflowFinished;
   final bool isTelegramConnected;
   final Future<void> Function() onLogout;
+  final Future<List<TelegramContact>> Function() onLoadContacts;
+
+  final Future<void> Function({
+    required String firstName,
+    String lastName,
+    required String phoneNumber,
+  }) onAddContact;
+
+  final TextEditingController voiceContactFirstNameController;
+  final TextEditingController voiceContactLastNameController;
+  final TextEditingController voiceContactPhoneController;
+  final ValueNotifier<String> contactDialogVoiceAction;
+  final Future<void> Function(String text) onAnnounce;
+
+  final bool openAddContactOnStart;
+
+  @override
+  State<_VoiceMateSettingsPage> createState() => _VoiceMateSettingsPageState();
+}
+
+class _VoiceMateSettingsPageState extends State<_VoiceMateSettingsPage> {
+  late Future<List<TelegramContact>> _contactsFuture;
+
+  @override
+  void initState() {
+    super.initState();
+    _contactsFuture = widget.onLoadContacts();
+
+    if (widget.openAddContactOnStart) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        Future<void>.delayed(const Duration(milliseconds: 500), () async {
+          if (!mounted) return;
+
+          final isAmharic =
+              widget.languageNotifier.value == AppLanguage.amharic;
+
+          await _showAddContactDialog(isAmharic);
+        });
+      });
+    }
+  }
+
+  void _refreshContacts() {
+    setState(() {
+      _contactsFuture = widget.onLoadContacts();
+    });
+  }
+
+  Future<void> _showAddContactDialog(bool isAmharic) async {
+    final firstNameController = widget.voiceContactFirstNameController;
+    final lastNameController = widget.voiceContactLastNameController;
+    final phoneController = widget.voiceContactPhoneController;
+
+    final formKey = GlobalKey<FormState>();
+    BuildContext? activeDialogContext;
+
+    void handleVoiceDialogAction() {
+      final action = widget.contactDialogVoiceAction.value;
+      if (action.isEmpty || activeDialogContext == null) return;
+
+      widget.contactDialogVoiceAction.value = '';
+
+      if (action == 'cancel') {
+        Navigator.of(activeDialogContext!).pop(false);
+      } else if (action == 'save') {
+        if (formKey.currentState!.validate()) {
+          Navigator.of(activeDialogContext!).pop(true);
+        }
+      }
+    }
+
+    widget.contactDialogVoiceAction.addListener(handleVoiceDialogAction);
+
+    try {
+      final result = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) {
+          activeDialogContext = dialogContext;
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (!mounted) return;
+
+            widget.onAnnounce(
+              isAmharic
+                  ? 'የእውቂያ መጨመሪያ ገጽ ተከፍቷል። ማይክሮፎኑን ወይም ከታች ያሉትን የመረጃ መስኮች ይንኩና በድምፅ ይናገሩ። መጀመሪያ ስሙን፣ ከዚያ የአያት ስምን እና የስልክ ቁጥሩን ከአገር መለያ ጋር ይናገሩ። ዝርዝሩን ካረጋገጡ በኋላ እሺ በማለት ያስቀምጡ፣ ወይም ይቅር በማለት ይሰርዙ።'
+                  : 'The Add Contact dialog is open. Tap the microphone button, a name or phone field, or an open area in the dialog to start voice entry. Say the first name, optional last name, and phone number with its country code. You can still edit the fields with the keyboard. VoiceMate will read the details back to you; say Yes to save or Cancel to stop.',
+            );
+          });
+          return AlertDialog(
+            insetPadding: const EdgeInsets.symmetric(
+              horizontal: 16,
+              vertical: 20,
+            ),
+            contentPadding: const EdgeInsets.fromLTRB(24, 20, 24, 16),
+            backgroundColor: const Color(0xFF17243D),
+            title: GestureDetector(
+              behavior: HitTestBehavior.opaque,
+              onTap: widget.onContactMicPressed,
+              child: Padding(
+                padding: const EdgeInsets.symmetric(vertical: 8),
+                child: Text(
+                  isAmharic ? 'አዲስ እውቂያ ጨምር' : 'Add Telegram contact',
+                  style: const TextStyle(color: Colors.white),
+                ),
+              ),
+            ),
+            content: ConstrainedBox(
+              constraints: BoxConstraints(
+                maxWidth: 560,
+                maxHeight: MediaQuery.of(dialogContext).size.height * 0.68,
+              ),
+              child: SizedBox(
+                width: MediaQuery.of(dialogContext).size.width * 0.88,
+                child: GestureDetector(
+                  behavior: HitTestBehavior.opaque,
+                  onTap: widget.onContactMicPressed,
+                  child: Form(
+                    key: formKey,
+                    child: SingleChildScrollView(
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        children: [
+                          Semantics(
+                            button: true,
+                            label: isAmharic
+                                ? 'በድምፅ የእውቂያ መረጃ ያስገቡ'
+                                : 'Use voice to enter contact details',
+                            child: ElevatedButton.icon(
+                              onPressed: widget.onContactMicPressed,
+                              icon: const Icon(Icons.mic),
+                              label: Text(
+                                isAmharic
+                                    ? 'በድምፅ ይናገሩ'
+                                    : 'Speak contact details',
+                              ),
+                            ),
+                          ),
+                          const SizedBox(height: 12),
+                          TextFormField(
+                            controller: firstNameController,
+                            onTap: widget.onContactMicPressed,
+                            style: const TextStyle(color: Colors.white),
+                            decoration: InputDecoration(
+                              labelText: isAmharic ? 'የመጀመሪያ ስም' : 'First name',
+                              labelStyle:
+                                  const TextStyle(color: Colors.white70),
+                            ),
+                            validator: (value) {
+                              if (value == null || value.trim().isEmpty) {
+                                return isAmharic
+                                    ? 'ስም ያስፈልጋል'
+                                    : 'First name is required';
+                              }
+                              return null;
+                            },
+                          ),
+                          TextFormField(
+                            controller: lastNameController,
+                            onTap: widget.onContactMicPressed,
+                            style: const TextStyle(color: Colors.white),
+                            decoration: InputDecoration(
+                              labelText: isAmharic
+                                  ? 'የአባት ስም (አማራጭ)'
+                                  : 'Last name (optional)',
+                              labelStyle:
+                                  const TextStyle(color: Colors.white70),
+                            ),
+                          ),
+                          TextFormField(
+                            controller: phoneController,
+                            onTap: widget.onContactMicPressed,
+                            keyboardType: TextInputType.phone,
+                            style: const TextStyle(color: Colors.white),
+                            decoration: InputDecoration(
+                              labelText: isAmharic
+                                  ? 'ስልክ ቁጥር (+251...)'
+                                  : 'Phone number (+251...)',
+                              labelStyle:
+                                  const TextStyle(color: Colors.white70),
+                              hintText: '+2519XXXXXXXX',
+                              hintStyle: const TextStyle(color: Colors.white38),
+                            ),
+                            validator: (value) {
+                              final phone = (value ?? '').replaceAll(
+                                RegExp(r'[\s()-]'),
+                                '',
+                              );
+
+                              if (!RegExp(r'^\+[1-9]\d{7,14}$')
+                                  .hasMatch(phone)) {
+                                return isAmharic
+                                    ? 'ትክክለኛ የአለም አቀፍ ቁጥር ያስገቡ'
+                                    : 'Enter a valid international phone number';
+                              }
+
+                              return null;
+                            },
+                          ),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.of(dialogContext).pop(false),
+                child: Text(isAmharic ? 'ሰርዝ' : 'Cancel'),
+              ),
+              ElevatedButton(
+                onPressed: () {
+                  if (formKey.currentState!.validate()) {
+                    Navigator.of(dialogContext).pop(true);
+                  }
+                },
+                child: Text(isAmharic ? 'ጨምር' : 'Add contact'),
+              ),
+            ],
+          );
+        },
+      );
+
+      if (!mounted) return;
+
+      if (result != true) {
+        await widget.onContactWorkflowFinished();
+
+        if (!mounted) return;
+
+        Navigator.of(context).popUntil((route) => route.isFirst);
+        return;
+      }
+
+      try {
+        await widget.onAddContact(
+          firstName: firstNameController.text.trim(),
+          lastName: lastNameController.text.trim(),
+          phoneNumber: phoneController.text.trim(),
+        );
+
+        if (!mounted) return;
+
+        _refreshContacts();
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              isAmharic
+                  ? 'እውቂያው ተጨምሯል'
+                  : 'Telegram contact added successfully.',
+            ),
+          ),
+        );
+
+        await widget.onContactWorkflowFinished();
+
+        if (!mounted) return;
+
+        Navigator.of(context).popUntil((route) => route.isFirst);
+      } catch (error) {
+        if (!mounted) return;
+
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              '${isAmharic ? 'እውቂያውን መጨመር አልተቻለም' : 'Could not add contact'}: $error',
+            ),
+          ),
+        );
+      }
+    } finally {
+      widget.contactDialogVoiceAction.removeListener(handleVoiceDialogAction);
+      // Controllers are owned and disposed by _HomeScreenState.
+    }
+  }
+
+  Widget _buildContactsCard(bool isAmharic) {
+    return Card(
+      color: const Color(0xFF17243D),
+      child: Padding(
+        padding: const EdgeInsets.all(12),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(
+                Icons.contacts_rounded,
+                color: Color(0xFF91A1FF),
+                size: 30,
+              ),
+              title: Text(
+                isAmharic ? 'የቴሌግራም እውቂያዎች' : 'Telegram contacts',
+                style: const TextStyle(
+                  color: Colors.white,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              subtitle: Text(
+                isAmharic
+                    ? 'የተቀመጡ እውቂያዎችን ይመልከቱ ወይም አዲስ ያክሉ'
+                    : 'View saved contacts or add a new contact',
+                style: const TextStyle(color: Color(0xFF9EACC5)),
+              ),
+              trailing: IconButton(
+                tooltip: isAmharic ? 'አድስ' : 'Refresh contacts',
+                onPressed: widget.isTelegramConnected ? _refreshContacts : null,
+                icon: const Icon(
+                  Icons.refresh_rounded,
+                  color: Color(0xFF91A1FF),
+                ),
+              ),
+            ),
+            if (!widget.isTelegramConnected)
+              Padding(
+                padding: const EdgeInsets.all(12),
+                child: Text(
+                  isAmharic
+                      ? 'እባክዎ መጀመሪያ ቴሌግራምን ያገናኙ'
+                      : 'Connect Telegram first to manage contacts.',
+                  style: const TextStyle(color: Colors.white70),
+                ),
+              )
+            else
+              FutureBuilder<List<TelegramContact>>(
+                future: _contactsFuture,
+                builder: (context, snapshot) {
+                  if (snapshot.connectionState == ConnectionState.waiting) {
+                    return const Padding(
+                      padding: EdgeInsets.all(16),
+                      child: Center(child: CircularProgressIndicator()),
+                    );
+                  }
+
+                  if (snapshot.hasError) {
+                    return ListTile(
+                      title: Text(
+                        isAmharic
+                            ? 'እውቂያዎችን መጫን አልተቻለም'
+                            : 'Could not load contacts',
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                      trailing: IconButton(
+                        onPressed: _refreshContacts,
+                        icon: const Icon(Icons.refresh, color: Colors.white),
+                      ),
+                    );
+                  }
+
+                  final contacts = snapshot.data ?? [];
+
+                  if (contacts.isEmpty) {
+                    return Padding(
+                      padding: const EdgeInsets.all(12),
+                      child: Text(
+                        isAmharic
+                            ? 'ምንም የተቀመጡ እውቂያዎች የሉም'
+                            : 'No saved Telegram contacts yet.',
+                        style: const TextStyle(color: Colors.white70),
+                      ),
+                    );
+                  }
+
+                  return Column(
+                    children: contacts.map((contact) {
+                      return ListTile(
+                        leading: const CircleAvatar(
+                          backgroundColor: Color(0xFF293B65),
+                          child: Icon(Icons.person, color: Colors.white),
+                        ),
+                        title: Text(
+                          contact.name,
+                          style: const TextStyle(color: Colors.white),
+                        ),
+                      );
+                    }).toList(),
+                  );
+                },
+              ),
+            const SizedBox(height: 8),
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                onPressed: widget.isTelegramConnected
+                    ? () => _showAddContactDialog(isAmharic)
+                    : null,
+                icon: const Icon(Icons.person_add_alt_1),
+                label: Text(
+                  isAmharic ? 'አዲስ እውቂያ ጨምር' : 'Add contact',
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
     return ValueListenableBuilder<AppLanguage>(
-      valueListenable: languageNotifier,
+      valueListenable: widget.languageNotifier,
       builder: (context, language, _) {
         final isAmharic = language == AppLanguage.amharic;
 
@@ -3807,7 +4745,11 @@ class _VoiceMateSettingsPage extends StatelessWidget {
               IconButton(
                 tooltip: isAmharic ? 'ወደ መነሻ ገጽ' : 'Home',
                 icon: const Icon(Icons.home_rounded),
-                onPressed: () {
+                onPressed: () async {
+                  await widget.onContactWorkflowFinished();
+
+                  if (!mounted) return;
+
                   Navigator.of(context).popUntil((route) => route.isFirst);
                 },
               ),
@@ -3817,7 +4759,7 @@ class _VoiceMateSettingsPage extends StatelessWidget {
             container: true,
             button: true,
             focusable: true,
-            onTap: onMicPressed,
+            onTap: widget.onMicPressed,
             excludeSemantics: true,
             label: isAmharic
                 ? 'ትልቁ የድምፅ መቆጣጠሪያ ቁልፍ'
@@ -3833,7 +4775,7 @@ class _VoiceMateSettingsPage extends StatelessWidget {
                 tooltip: isAmharic
                     ? 'የድምፅ መቆጣጠሪያ፤ ይንኩ፣ ይናገሩ፣ እንደገና ይንኩ'
                     : 'Voice navigation: tap, speak, tap again to finish',
-                onPressed: onMicPressed,
+                onPressed: widget.onMicPressed,
                 backgroundColor: const Color(0xFF586BFF),
                 foregroundColor: Colors.white,
                 icon: const Icon(Icons.mic_rounded, size: 44),
@@ -3847,7 +4789,7 @@ class _VoiceMateSettingsPage extends StatelessWidget {
           ),
           body: GestureDetector(
             behavior: HitTestBehavior.opaque,
-            onTap: onMicPressed,
+            onTap: widget.onMicPressed,
             child: ListView(
               padding: const EdgeInsets.all(18),
               children: [
@@ -3872,7 +4814,7 @@ class _VoiceMateSettingsPage extends StatelessWidget {
                       RadioGroup<AppLanguage>(
                         groupValue: language,
                         onChanged: (value) {
-                          if (value != null) onLanguageChanged(value);
+                          if (value != null) widget.onLanguageChanged(value);
                         },
                         child: const Column(
                           children: [
@@ -3936,11 +4878,12 @@ class _VoiceMateSettingsPage extends StatelessWidget {
                     ),
                   ),
                 ),
+                _buildContactsCard(isAmharic),
                 const SizedBox(height: 12),
                 Card(
                   color: const Color(0xFF17243D),
                   child: ListTile(
-                    enabled: isTelegramConnected,
+                    enabled: widget.isTelegramConnected,
                     leading: const Icon(
                       Icons.logout_rounded,
                       color: Color(0xFFFF8A80),
@@ -3950,7 +4893,7 @@ class _VoiceMateSettingsPage extends StatelessWidget {
                       style: const TextStyle(color: Colors.white),
                     ),
                     subtitle: Text(
-                      isTelegramConnected
+                      widget.isTelegramConnected
                           ? (isAmharic
                               ? 'ከቴሌግራም መለያዎ ይውጡ'
                               : 'Disconnect your Telegram account')
@@ -3959,7 +4902,7 @@ class _VoiceMateSettingsPage extends StatelessWidget {
                               : 'Telegram is not connected'),
                       style: const TextStyle(color: Color(0xFF9EACC5)),
                     ),
-                    onTap: !isTelegramConnected
+                    onTap: !widget.isTelegramConnected
                         ? null
                         : () async {
                             final confirmed = await showDialog<bool>(
@@ -3994,7 +4937,7 @@ class _VoiceMateSettingsPage extends StatelessWidget {
                             );
 
                             if (confirmed == true) {
-                              await onLogout();
+                              await widget.onLogout();
                             }
                           },
                   ),

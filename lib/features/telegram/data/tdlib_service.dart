@@ -214,6 +214,8 @@ class TdlibService {
   final Map<int, List<TelegramMessage>> _messagesByChat = {};
 
   final Map<String, int> _pendingHistoryRequests = {};
+  final Set<int> _historyLoadingChats = <int>{};
+  final Map<String, int> _pendingHistoryLimits = {};
 
   final Map<String, Completer<List<TelegramMessage>>> _pendingUnreadRequests =
       {};
@@ -222,7 +224,7 @@ class TdlibService {
 
   final Map<String, Completer<List<int>>> _pendingContactListRequests = {};
 
-  final Map<String, Completer<void>> _pendingAddContactRequests = {};
+  final Map<String, Completer<List<int>>> _pendingAddContactRequests = {};
 
   final Map<String, Completer<TelegramMessage>> _pendingSendRequests = {};
 
@@ -344,6 +346,17 @@ class TdlibService {
         final extra = json['@extra'];
 
         if (extra is String) {
+          // Release a chat-history loading sequence if TDLib rejects a request.
+          final failedChatId = _pendingHistoryRequests.remove(extra);
+          _pendingHistoryLimits.remove(extra);
+
+          if (failedChatId != null) {
+            _historyLoadingChats.remove(failedChatId);
+            debugPrint(
+              'VOICEMATE: History loading failed for chat $failedChatId: $message',
+            );
+          }
+
           // Handle failed text-message requests.
           final sendCompleter = _pendingSendRequests.remove(extra);
 
@@ -433,12 +446,18 @@ class TdlibService {
         }
       }
 
-      if (type == 'ok' && json['@extra'] is String) {
+      if (type == 'importedContacts' && json['@extra'] is String) {
         final extra = json['@extra'] as String;
         final completer = _pendingAddContactRequests.remove(extra);
 
         if (completer != null && !completer.isCompleted) {
-          completer.complete();
+          final rawIds = json['user_ids'];
+
+          final ids = rawIds is List
+              ? rawIds.whereType<num>().map((id) => id.toInt()).toList()
+              : <int>[];
+
+          completer.complete(ids);
         }
       }
 
@@ -532,6 +551,11 @@ class TdlibService {
       _chatCache.clear();
       _chatOrder.clear();
       _messagesByChat.clear();
+
+      _pendingHistoryRequests.clear();
+      _pendingHistoryLimits.clear();
+      _historyLoadingChats.clear();
+
       _userNames.clear();
 
       // Notify screens that the old session's data is no longer available.
@@ -609,32 +633,64 @@ class TdlibService {
   ///
   /// Results are emitted on [messagesStream]. The UI should listen to that
   /// stream and display only messages whose chatId matches the open chat.
-  void openChat(int chatId, {int limit = 50}) {
+  void openChat(int chatId, {int limit = 100}) {
+    debugPrint(
+      'VOICEMATE HISTORY: openChat called. '
+      'Chat=$chatId, auth=$currentAuthStep, client=$_clientId',
+    );
+
     if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
       _setStatus('Connect Telegram before opening a conversation.');
       return;
     }
 
-    final safeLimit = limit.clamp(1, 100);
+    // Prevent multiple history-loading sequences for the same chat.
+    if (!_historyLoadingChats.add(chatId)) {
+      return;
+    }
+
+    _messagesByChat.putIfAbsent(chatId, () => []);
+    _publishMessages(chatId);
+
+    _setStatus('Loading conversation history...');
+
+    _requestChatHistory(
+      chatId,
+      fromMessageId: 0,
+      offset: 0,
+      limit: limit.clamp(1, 100),
+    );
+  }
+
+  void _requestChatHistory(
+    int chatId, {
+    required int fromMessageId,
+    required int offset,
+    required int limit,
+  }) {
+    if (_clientId == null || currentAuthStep != TdlibAuthStep.ready) {
+      return;
+    }
 
     final extra =
         'voicemate_history_${chatId}_${DateTime.now().microsecondsSinceEpoch}';
 
     _pendingHistoryRequests[extra] = chatId;
+    _pendingHistoryLimits[extra] = limit;
 
-    _messagesByChat[chatId] = [];
-    _publishMessages(chatId);
-
-    _setStatus('Loading conversation...');
+    debugPrint(
+      'VOICEMATE HISTORY: Sending getChatHistory. '
+      'Chat=$chatId, from=$fromMessageId, limit=$limit',
+    );
 
     TdPlugin.instance.tdSend(
       _clientId!,
       jsonEncode({
         '@type': 'getChatHistory',
         'chat_id': chatId,
-        'from_message_id': 0,
-        'offset': 0,
-        'limit': safeLimit,
+        'from_message_id': fromMessageId,
+        'offset': offset,
+        'limit': limit,
         'only_local': false,
         '@extra': extra,
       }),
@@ -878,6 +934,7 @@ class TdlibService {
 
     final chatId = _pendingHistoryRequests.remove(extra);
     final unreadCompleter = _pendingUnreadRequests.remove(extra);
+    final requestedLimit = _pendingHistoryLimits.remove(extra);
 
     if (chatId == null) return;
 
@@ -892,9 +949,9 @@ class TdlibService {
       }
     }
 
-    // TDLib returns history newest-first. Store/display oldest-first.
     parsed.sort((a, b) => a.date.compareTo(b.date));
 
+    // Preserve the existing unread-message handling.
     if (unreadCompleter != null) {
       final chat = _chatCache[chatId];
 
@@ -921,14 +978,54 @@ class TdlibService {
       return;
     }
 
-    _messagesByChat[chatId] = parsed;
+    // Merge messages instead of replacing the existing cache.
+    final existing = _messagesByChat.putIfAbsent(
+      chatId,
+      () => <TelegramMessage>[],
+    );
+
+    final knownIds = existing.map((message) => message.id).toSet();
+    var addedCount = 0;
+
+    for (final message in parsed) {
+      if (knownIds.add(message.id)) {
+        existing.add(message);
+        addedCount++;
+      }
+    }
+
+    existing.sort((a, b) => a.date.compareTo(b.date));
+
     _publishMessages(chatId);
 
-    _setStatus('Loaded ${parsed.length} messages.');
-
     debugPrint(
-      'VOICEMATE: Loaded ${parsed.length} messages for chat $chatId.',
+      'VOICEMATE: Loaded ${parsed.length} more messages '
+      'for chat $chatId. Total: ${existing.length}.',
     );
+
+    // Request the next older batch only when this page made progress.
+    if (requestedLimit != null &&
+        parsed.length >= requestedLimit &&
+        parsed.isNotEmpty &&
+        addedCount > 0 &&
+        parsed.first.id > 0) {
+      final oldestMessageId = parsed.first.id;
+
+      _requestChatHistory(
+        chatId,
+        fromMessageId: oldestMessageId,
+        offset: -1,
+        limit: requestedLimit,
+      );
+    } else {
+      _historyLoadingChats.remove(chatId);
+
+      _setStatus('Loaded ${existing.length} messages.');
+
+      debugPrint(
+        'VOICEMATE: Finished loading available history for chat $chatId.',
+      );
+    }
   }
 
   /// Downloads the original photo attached to a Telegram message.
@@ -1628,7 +1725,7 @@ class TdlibService {
     }).toList();
   }
 
-  /// Adds a Telegram contact using an international phone number.
+  /// Imports a contact into Telegram using their phone number.
   Future<void> addContact({
     required String firstName,
     String lastName = '',
@@ -1651,39 +1748,51 @@ class TdlibService {
 
     if (!RegExp(r'^\+[1-9]\d{7,14}$').hasMatch(cleanPhone)) {
       throw ArgumentError(
-        'Enter the phone number in international format, '
-        'including the country code, for example +2519XXXXXXXX.',
+        'Enter the phone number with country code, for example +2519XXXXXXXX.',
       );
     }
 
     final extra =
-        'voicemate_add_contact_${DateTime.now().microsecondsSinceEpoch}';
+        'voicemate_import_contact_${DateTime.now().microsecondsSinceEpoch}';
 
-    final completer = Completer<void>();
+    final completer = Completer<List<int>>();
     _pendingAddContactRequests[extra] = completer;
 
-    TdPlugin.instance.tdSend(
-      _clientId!,
-      jsonEncode({
-        '@type': 'addContact',
-        'contact': {
-          '@type': 'contact',
-          'phone_number': cleanPhone,
-          'first_name': cleanFirstName,
-          'last_name': cleanLastName,
-          'vcard': '',
-          'user_id': 0,
-        },
-        'share_phone_number': false,
-        '@extra': extra,
-      }),
-    );
+    try {
+      TdPlugin.instance.tdSend(
+        _clientId!,
+        jsonEncode({
+          '@type': 'importContacts',
+          'contacts': [
+            {
+              '@type': 'contact',
+              'phone_number': cleanPhone,
+              'first_name': cleanFirstName,
+              'last_name': cleanLastName,
+              'vcard': '',
+              'user_id': 0,
+            },
+          ],
+          '@extra': extra,
+        }),
+      );
 
-    await completer.future.timeout(
-      const Duration(seconds: 30),
-    );
+      final userIds = await completer.future.timeout(
+        const Duration(seconds: 30),
+      );
 
-    _setStatus('Telegram contact added successfully.');
+      if (userIds.isEmpty || userIds.first == 0) {
+        throw StateError(
+          'Telegram could not match this phone number to an account. '
+          'Check the number and ask the person to make sure their Telegram '
+          'account can be found by phone number.',
+        );
+      }
+
+      _setStatus('Telegram contact added successfully.');
+    } finally {
+      _pendingAddContactRequests.remove(extra);
+    }
   }
 
   /// Requests the main Telegram chat list.
@@ -1997,6 +2106,8 @@ class TdlibService {
     _pendingSendRequests.clear();
     _pendingFileDownloads.clear();
     _pendingHistoryRequests.clear();
+    _pendingHistoryLimits.clear();
+    _historyLoadingChats.clear();
 
     _statusController.close();
     _authStepController.close();

@@ -1029,7 +1029,9 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
       final content = await _getMessageTextForReading(latest);
 
-      final announcement = '$introduction $content';
+      final dateTimeSpeech = _notificationDateTimeSpeech(latest.date);
+
+      final announcement = '$introduction $dateTimeSpeech $content';
 
       setState(() {
         _isSpeaking = true;
@@ -1216,15 +1218,24 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
     // Normal text notification.
     final content = await _getMessageContentForSpeech(message);
+    final dateTimeSpeech = _notificationDateTimeSpeech(message.date);
+
+    final messageNumber = _am
+        ? _amharicNumber(_notificationIndex + 1)
+        : '${_notificationIndex + 1}';
+
+    final announcement = _am
+        ? 'አዲስ መልዕክት $messageNumber ከ ${widget.chat.title}። '
+            '$dateTimeSpeech'
+        : 'New message $messageNumber from ${widget.chat.title}. '
+            '$dateTimeSpeech';
 
     setState(() {
-      _voiceStatus = _am
-          ? 'አዲስ መልዕክት ${_notificationIndex + 1} ከ ${widget.chat.title}።'
-          : 'New message ${_notificationIndex + 1} from ${widget.chat.title}.';
+      _voiceStatus = announcement;
     });
 
     try {
-      await _speakAutomatically(content);
+      await _speakAutomatically('$announcement $content');
       if (!mounted || _stopRequested) return;
 
       widget.service.markMessagesAsRead(
@@ -1689,6 +1700,56 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
             .hasMatch(value);
   }
 
+  bool _isAffirmativeVoiceAnswer(String value, String compact) {
+    const english = {
+      'yes',
+      'yeah',
+      'yep',
+      'yup',
+      'sure',
+      'okay',
+      'ok',
+      'alright',
+      'of course',
+      'go ahead',
+      'do it',
+      'confirm',
+    };
+
+    const amharic = {
+      'አዎ',
+      'አው',
+      'አዎን',
+      'እሺ',
+      'እሺነው',
+      'ትክክል',
+    };
+
+    return english.contains(value) || amharic.contains(compact);
+  }
+
+  bool _isNegativeVoiceAnswer(String value, String compact) {
+    const english = {
+      'no',
+      'nope',
+      'nah',
+      'not now',
+      'no thanks',
+      'cancel',
+      'skip',
+      'do not',
+    };
+
+    const amharic = {
+      'አይ',
+      'አይደለም',
+      'አይአመሰግናለሁ',
+      'አይፈልግም',
+    };
+
+    return english.contains(value) || amharic.contains(compact);
+  }
+
   Future<void> _handleVoiceCommand(String spokenText) async {
     final text = spokenText.trim();
     if (text.isEmpty ||
@@ -1784,22 +1845,10 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
       if (_awaitingNotificationVoicePlaybackChoice &&
           _pendingIncomingVoiceMessage != null) {
-        final yes = value == 'yes' ||
-            value == 'yeah' ||
-            value == 'yep' ||
-            value == 'sure' ||
-            value == 'okay' ||
-            value == 'ok' ||
-            _isPlayVoiceCommand(value, compact) ||
-            compact == 'አዎ' ||
-            compact == 'አዎን' ||
-            compact == 'እሺ';
+        final yes = _isAffirmativeVoiceAnswer(value, compact) ||
+            _isPlayVoiceCommand(value, compact);
 
-        final no = value == 'no' ||
-            value == 'nope' ||
-            value == 'not now' ||
-            compact == 'አይ' ||
-            compact == 'አይደለም';
+        final no = _isNegativeVoiceAnswer(value, compact);
 
         if (yes || no) {
           _incomingVoiceReplyTimer?.cancel();
@@ -1863,22 +1912,9 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       }
 
       if (_awaitingNotificationReplyChoice) {
-        final yes = value == 'yes' ||
-            value == 'yeah' ||
-            value == 'yep' ||
-            value == 'sure' ||
-            value == 'okay' ||
-            value == 'ok' ||
-            compact == 'አዎ' ||
-            compact == 'እሺ' ||
-            compact == 'አዎን';
-        final no = value == 'no' ||
-            value == 'nope' ||
-            value == 'not now' ||
-            value == 'skip' ||
-            compact == 'አይ' ||
-            compact == 'አይደለም' ||
-            compact == 'አይአመሰግናለሁ';
+        final yes = _isAffirmativeVoiceAnswer(value, compact);
+
+        final no = _isNegativeVoiceAnswer(value, compact);
 
         if (yes) {
           _awaitingNotificationReplyChoice = false;
@@ -1904,23 +1940,10 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
       // Answering whether to play an incoming voice message.
       if (_awaitingIncomingVoiceReply && _pendingIncomingVoiceMessage != null) {
-        final yes = value == 'yes' ||
-            value == 'yeah' ||
-            value == 'yep' ||
-            value == 'sure' ||
-            value == 'okay' ||
-            value == 'ok' ||
-            _isPlayVoiceCommand(value, compact) ||
-            compact == 'አዎ' ||
-            compact == 'አዎን' ||
-            compact == 'እሺ';
+        final yes = _isAffirmativeVoiceAnswer(value, compact) ||
+            _isPlayVoiceCommand(value, compact);
 
-        final no = value == 'no' ||
-            value == 'nope' ||
-            value == 'not now' ||
-            value == 'do not play' ||
-            compact == 'አይ' ||
-            compact == 'አይደለም';
+        final no = _isNegativeVoiceAnswer(value, compact);
 
         if (yes || no) {
           _incomingVoiceReplyTimer?.cancel();
@@ -2372,6 +2395,130 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     widget.service.openChat(widget.chat.id);
   }
 
+  String _amharicNumber(int number) {
+    const smallNumbers = [
+      'ዜሮ',
+      'አንድ',
+      'ሁለት',
+      'ሶስት',
+      'አራት',
+      'አምስት',
+      'ስድስት',
+      'ሰባት',
+      'ስምንት',
+      'ዘጠኝ',
+      'አስር',
+      'አስራ አንድ',
+      'አስራ ሁለት',
+      'አስራ ሶስት',
+      'አስራ አራት',
+      'አስራ አምስት',
+      'አስራ ስድስት',
+      'አስራ ሰባት',
+      'አስራ ስምንት',
+      'አስራ ዘጠኝ',
+    ];
+
+    const tens = [
+      '',
+      '',
+      'ሃያ',
+      'ሰላሳ',
+      'አርባ',
+      'ሃምሳ',
+      'ስሳ',
+      'ሰባ',
+      'ሰማንያ',
+      'ዘጠና',
+    ];
+
+    if (number < 0) return 'ማይነስ ${_amharicNumber(-number)}';
+
+    if (number < 20) return smallNumbers[number];
+
+    if (number < 100) {
+      final remainder = number % 10;
+      return remainder == 0
+          ? tens[number ~/ 10]
+          : '${tens[number ~/ 10]} ${smallNumbers[remainder]}';
+    }
+
+    if (number < 1000) {
+      final hundreds = number ~/ 100;
+      final remainder = number % 100;
+      final prefix = hundreds == 1 ? 'መቶ' : '${_amharicNumber(hundreds)} መቶ';
+
+      return remainder == 0 ? prefix : '$prefix ${_amharicNumber(remainder)}';
+    }
+
+    if (number < 10000) {
+      final thousands = number ~/ 1000;
+      final remainder = number % 1000;
+      final prefix = thousands == 1 ? 'ሺህ' : '${_amharicNumber(thousands)} ሺህ';
+
+      return remainder == 0 ? prefix : '$prefix ${_amharicNumber(remainder)}';
+    }
+
+    return number.toString();
+  }
+
+  String _notificationDateTimeSpeech(int seconds) {
+    if (seconds <= 0) return '';
+
+    final date = DateTime.fromMillisecondsSinceEpoch(
+      seconds * 1000,
+      isUtc: true,
+    ).add(const Duration(hours: 3));
+
+    if (_am) {
+      const months = [
+        'ጃንዋሪ',
+        'ፌብሩዋሪ',
+        'ማርች',
+        'ኤፕሪል',
+        'ሜይ',
+        'ጁን',
+        'ጁላይ',
+        'ኦገስት',
+        'ሴፕቴምበር',
+        'ኦክቶበር',
+        'ኖቬምበር',
+        'ዲሴምበር',
+      ];
+
+      final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
+      final period = date.hour < 12 ? 'ጠዋት' : 'ከሰዓት';
+
+      return 'በ${months[date.month - 1]} '
+          '${_amharicNumber(date.day)} '
+          '${_amharicNumber(date.year)} ዓመት፣ '
+          '$period ${_amharicNumber(hour)} ሰዓት '
+          '${_amharicNumber(date.minute)} ደቂቃ።';
+    }
+
+    const months = [
+      'January',
+      'February',
+      'March',
+      'April',
+      'May',
+      'June',
+      'July',
+      'August',
+      'September',
+      'October',
+      'November',
+      'December',
+    ];
+
+    final hour = date.hour % 12 == 0 ? 12 : date.hour % 12;
+    final minute = date.minute.toString().padLeft(2, '0');
+    final period = date.hour < 12 ? 'AM' : 'PM';
+
+    return '${months[date.month - 1]} ${date.day}, '
+        '${date.year} at $hour:$minute $period.';
+  }
+
   String _timeLabel(int seconds) {
     if (seconds <= 0) return '';
 
@@ -2381,6 +2528,55 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     final minute = date.minute.toString().padLeft(2, '0');
 
     return '$hour:$minute';
+  }
+
+  bool _shouldShowDateSeparator(int displayIndex) {
+    final messageIndex = _messages.length - 1 - displayIndex;
+
+    if (messageIndex < 0 || messageIndex >= _messages.length) {
+      return false;
+    }
+
+    final current = DateTime.fromMillisecondsSinceEpoch(
+      _messages[messageIndex].date * 1000,
+    ).toLocal();
+
+    if (messageIndex == 0) return true;
+
+    final older = DateTime.fromMillisecondsSinceEpoch(
+      _messages[messageIndex - 1].date * 1000,
+    ).toLocal();
+
+    return current.year != older.year ||
+        current.month != older.month ||
+        current.day != older.day;
+  }
+
+  String _dateSeparatorLabel(int seconds) {
+    if (seconds <= 0) return '';
+
+    final date = DateTime.fromMillisecondsSinceEpoch(
+      seconds * 1000,
+    ).toLocal();
+
+    final now = DateTime.now();
+
+    final today = DateTime(now.year, now.month, now.day);
+    final messageDay = DateTime(date.year, date.month, date.day);
+    final difference = today.difference(messageDay).inDays;
+
+    if (difference == 0) {
+      return _am ? 'ዛሬ' : 'Today';
+    }
+
+    if (difference == 1) {
+      return _am ? 'ትናንት' : 'Yesterday';
+    }
+
+    final day = date.day.toString().padLeft(2, '0');
+    final month = date.month.toString().padLeft(2, '0');
+
+    return '$day/$month/${date.year}';
   }
 
   @override
@@ -2762,149 +2958,184 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
                                 ? colors.primaryContainer
                                 : colors.surfaceContainerHighest;
 
-                            return GestureDetector(
-                              onDoubleTap: () => _selectReplyTarget(message),
-                              child: Align(
-                                alignment: outgoing
-                                    ? Alignment.centerRight
-                                    : Alignment.centerLeft,
-                                child: ConstrainedBox(
-                                  constraints: BoxConstraints(
-                                    maxWidth:
-                                        MediaQuery.sizeOf(context).width * 0.82,
-                                  ),
-                                  child: Container(
-                                    margin: const EdgeInsets.symmetric(
-                                      vertical: 5,
-                                    ),
+                            return Column(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                if (_shouldShowDateSeparator(index))
+                                  Padding(
                                     padding: const EdgeInsets.symmetric(
-                                      horizontal: 13,
-                                      vertical: 9,
+                                        vertical: 12),
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 6,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: Theme.of(context)
+                                            .colorScheme
+                                            .surfaceContainerHighest,
+                                        borderRadius: BorderRadius.circular(20),
+                                      ),
+                                      child: Text(
+                                        _dateSeparatorLabel(message.date),
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .labelSmall,
+                                      ),
                                     ),
-                                    decoration: BoxDecoration(
-                                      color: bubbleColor,
-                                      borderRadius: BorderRadius.circular(16),
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.end,
-                                      children: [
-                                        if (!outgoing &&
-                                            message.senderName.isNotEmpty)
-                                          Align(
-                                            alignment: Alignment.centerLeft,
-                                            child: Text(
-                                              message.senderName,
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .labelSmall
-                                                  ?.copyWith(
-                                                    color: colors.primary,
-                                                    fontWeight: FontWeight.bold,
-                                                  ),
-                                            ),
-                                          ),
-                                        if (_isSupportedVisualMedia(message))
-                                          _buildMessageMedia(message),
-                                        if (message.text.trim().isNotEmpty)
-                                          Align(
-                                            alignment: Alignment.centerLeft,
-                                            child: SelectableText(
-                                              message.text,
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .bodyLarge,
-                                            ),
-                                          ),
-                                        if (!_isSupportedVisualMedia(message) &&
-                                            message.contentType !=
-                                                'messageVoiceNote' &&
-                                            message.text.trim().isEmpty)
-                                          Align(
-                                            alignment: Alignment.centerLeft,
-                                            child: Text(
-                                              '(${message.contentType})',
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .bodyLarge,
-                                            ),
-                                          ),
-                                        if (message.contentType ==
-                                            'messageVoiceNote')
-                                          Align(
-                                            alignment: Alignment.centerLeft,
-                                            child: Row(
-                                              mainAxisSize: MainAxisSize.min,
-                                              children: [
-                                                IconButton(
-                                                  tooltip: _downloadingVoiceMessageId ==
-                                                          message.id
-                                                      ? (_am
-                                                          ? 'በማውረድ ላይ'
-                                                          : 'Downloading voice message')
-                                                      : (_playingVoiceMessageId ==
-                                                                  message.id &&
-                                                              _isPlayingVoiceMessage
+                                  ),
+                                GestureDetector(
+                                  onDoubleTap: () =>
+                                      _selectReplyTarget(message),
+                                  child: Align(
+                                    alignment: outgoing
+                                        ? Alignment.centerRight
+                                        : Alignment.centerLeft,
+                                    child: ConstrainedBox(
+                                      constraints: BoxConstraints(
+                                        maxWidth:
+                                            MediaQuery.sizeOf(context).width *
+                                                0.82,
+                                      ),
+                                      child: Container(
+                                        margin: const EdgeInsets.symmetric(
+                                          vertical: 5,
+                                        ),
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 13,
+                                          vertical: 9,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: bubbleColor,
+                                          borderRadius:
+                                              BorderRadius.circular(16),
+                                        ),
+                                        child: Column(
+                                          crossAxisAlignment:
+                                              CrossAxisAlignment.end,
+                                          children: [
+                                            if (!outgoing &&
+                                                message.senderName.isNotEmpty)
+                                              Align(
+                                                alignment: Alignment.centerLeft,
+                                                child: Text(
+                                                  message.senderName,
+                                                  style: Theme.of(context)
+                                                      .textTheme
+                                                      .labelSmall
+                                                      ?.copyWith(
+                                                        color: colors.primary,
+                                                        fontWeight:
+                                                            FontWeight.bold,
+                                                      ),
+                                                ),
+                                              ),
+                                            if (_isSupportedVisualMedia(
+                                                message))
+                                              _buildMessageMedia(message),
+                                            if (message.text.trim().isNotEmpty)
+                                              Align(
+                                                alignment: Alignment.centerLeft,
+                                                child: SelectableText(
+                                                  message.text,
+                                                  style: Theme.of(context)
+                                                      .textTheme
+                                                      .bodyLarge,
+                                                ),
+                                              ),
+                                            if (!_isSupportedVisualMedia(
+                                                    message) &&
+                                                message.contentType !=
+                                                    'messageVoiceNote' &&
+                                                message.text.trim().isEmpty)
+                                              Align(
+                                                alignment: Alignment.centerLeft,
+                                                child: Text(
+                                                  '(${message.contentType})',
+                                                  style: Theme.of(context)
+                                                      .textTheme
+                                                      .bodyLarge,
+                                                ),
+                                              ),
+                                            if (message.contentType ==
+                                                'messageVoiceNote')
+                                              Align(
+                                                alignment: Alignment.centerLeft,
+                                                child: Row(
+                                                  mainAxisSize:
+                                                      MainAxisSize.min,
+                                                  children: [
+                                                    IconButton(
+                                                      tooltip: _downloadingVoiceMessageId == message.id
                                                           ? (_am
-                                                              ? 'አቁም'
-                                                              : 'Pause voice message')
-                                                          : (_am
-                                                              ? 'የድምፅ መልዕክት አጫውት'
-                                                              : 'Play voice message')),
-                                                  onPressed:
-                                                      _downloadingVoiceMessageId !=
-                                                              null
-                                                          ? null
-                                                          : () =>
-                                                              _playVoiceMessage(
-                                                                  message),
-                                                  icon:
-                                                      _downloadingVoiceMessageId ==
-                                                              message.id
-                                                          ? const SizedBox(
-                                                              width: 22,
-                                                              height: 22,
-                                                              child:
-                                                                  CircularProgressIndicator(
+                                                              ? 'በማውረድ ላይ'
+                                                              : 'Downloading voice message')
+                                                          : (_playingVoiceMessageId ==
+                                                                      message
+                                                                          .id &&
+                                                                  _isPlayingVoiceMessage
+                                                              ? (_am
+                                                                  ? 'አቁም'
+                                                                  : 'Pause voice message')
+                                                              : (_am
+                                                                  ? 'የድምፅ መልዕክት አጫውት'
+                                                                  : 'Play voice message')),
+                                                      onPressed:
+                                                          _downloadingVoiceMessageId !=
+                                                                  null
+                                                              ? null
+                                                              : () =>
+                                                                  _playVoiceMessage(
+                                                                      message),
+                                                      icon:
+                                                          _downloadingVoiceMessageId ==
+                                                                  message.id
+                                                              ? const SizedBox(
+                                                                  width: 22,
+                                                                  height: 22,
+                                                                  child: CircularProgressIndicator(
                                                                       strokeWidth:
                                                                           2),
-                                                            )
-                                                          : Icon(
-                                                              _playingVoiceMessageId ==
-                                                                          message
-                                                                              .id &&
-                                                                      _isPlayingVoiceMessage
-                                                                  ? Icons
-                                                                      .pause_circle_filled
-                                                                  : Icons
-                                                                      .play_circle_fill,
-                                                              size: 30,
-                                                            ),
+                                                                )
+                                                              : Icon(
+                                                                  _playingVoiceMessageId ==
+                                                                              message
+                                                                                  .id &&
+                                                                          _isPlayingVoiceMessage
+                                                                      ? Icons
+                                                                          .pause_circle_filled
+                                                                      : Icons
+                                                                          .play_circle_fill,
+                                                                  size: 30,
+                                                                ),
+                                                    ),
+                                                    Text(
+                                                      _am
+                                                          ? 'የድምፅ መልዕክት'
+                                                          : 'Voice message',
+                                                    ),
+                                                  ],
                                                 ),
-                                                Text(
-                                                  _am
-                                                      ? 'የድምፅ መልዕክት'
-                                                      : 'Voice message',
+                                              ),
+                                            if (_timeLabel(message.date)
+                                                .isNotEmpty)
+                                              Padding(
+                                                padding: const EdgeInsets.only(
+                                                    top: 4),
+                                                child: Text(
+                                                  _timeLabel(message.date),
+                                                  style: Theme.of(context)
+                                                      .textTheme
+                                                      .labelSmall,
                                                 ),
-                                              ],
-                                            ),
-                                          ),
-                                        if (_timeLabel(message.date).isNotEmpty)
-                                          Padding(
-                                            padding:
-                                                const EdgeInsets.only(top: 4),
-                                            child: Text(
-                                              _timeLabel(message.date),
-                                              style: Theme.of(context)
-                                                  .textTheme
-                                                  .labelSmall,
-                                            ),
-                                          ),
-                                      ],
+                                              ),
+                                          ],
+                                        ),
+                                      ),
                                     ),
                                   ),
                                 ),
-                              ),
+                              ],
                             );
                           },
                         ),
