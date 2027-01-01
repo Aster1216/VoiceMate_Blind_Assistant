@@ -1,4 +1,4 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
@@ -60,6 +60,11 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _usingAmharicBackend = false;
   bool _telegramConnected = false;
   bool _awaitingTelegramLogoutConfirmation = false;
+  bool _awaitingLeaveChatConfirmation = false;
+  bool _awaitingLeaveChatChoice = false;
+
+  TelegramChat? _pendingLeaveChat;
+  List<TelegramChat> _pendingLeaveChoices = [];
   bool _awaitingMessageRecipient = false;
   bool _awaitingVoiceMessageRecipient = false;
 
@@ -2544,6 +2549,217 @@ class _HomeScreenState extends State<HomeScreen> {
     );
   }
 
+  Future<void> _handleLeaveNamedGroupOrChannel(String query) async {
+    if (!_telegramConnected) {
+      await _speakResponse(
+        _am ? 'እባክዎ ቴሌግራምን መጀመሪያ ያገናኙ።' : 'Please connect Telegram first.',
+      );
+      return;
+    }
+
+    try {
+      await _telegramService.refreshChats();
+
+      if (!mounted) return;
+
+      setState(() {
+        _telegramChats = _telegramService.currentChats;
+      });
+    } catch (error) {
+      await _speakResponse(
+        _am
+            ? 'የቴሌግራም ውይይቶችን ማደስ አልተቻለም።'
+            : 'I could not refresh your Telegram conversations.',
+      );
+      return;
+    }
+
+    final eligibleChats = _telegramChats
+        .where(
+          (chat) => _isGroupChat(chat) || _isChannelChat(chat),
+        )
+        .toList();
+
+    if (query.trim().isEmpty) {
+      await _speakResponse(
+        _am
+            ? 'የሚወጡበትን ቡድን ወይም ቻናል ስም ይናገሩ።'
+            : 'Please say the name of the group or channel you want to leave.',
+      );
+      return;
+    }
+
+    final normalizedQuery = query.toLowerCase().trim().replaceAll(
+          RegExp(r'\s+'),
+          ' ',
+        );
+
+    final exactMatches = eligibleChats.where((chat) {
+      final title = chat.title.toLowerCase().trim().replaceAll(
+            RegExp(r'\s+'),
+            ' ',
+          );
+      return title == normalizedQuery;
+    }).toList();
+
+    final matches = exactMatches.isNotEmpty
+        ? exactMatches
+        : eligibleChats.where((chat) {
+            return chat.title.toLowerCase().contains(normalizedQuery);
+          }).toList();
+
+    if (matches.isEmpty) {
+      await _speakResponse(
+        _am
+            ? '$query የሚባል ቡድን ወይም ቻናል አልተገኘም።'
+            : 'I could not find a group or channel named $query.',
+      );
+      return;
+    }
+
+    if (matches.length > 1) {
+      _pendingLeaveChoices = matches;
+      _awaitingLeaveChatChoice = true;
+
+      final options = <String>[];
+      for (var i = 0; i < matches.length; i++) {
+        options.add(
+          _am
+              ? 'ምርጫ ${i + 1}: ${matches[i].title}'
+              : 'Option ${i + 1}: ${matches[i].title}',
+        );
+      }
+
+      await _speakResponse(
+        _am
+            ? 'ከአንድ በላይ ውጤቶች ተገኝተዋል። ${options.join('። ')}። ቁጥሩን ይናገሩ።'
+            : 'I found multiple matches. ${options.join('. ')}. Say the option number.',
+      );
+      return;
+    }
+
+    await _askLeaveChatConfirmation(matches.first);
+  }
+
+  Future<void> _askLeaveChatConfirmation(TelegramChat chat) async {
+    _pendingLeaveChat = chat;
+    _awaitingLeaveChatConfirmation = true;
+    _awaitingLeaveChatChoice = false;
+    _pendingLeaveChoices = [];
+
+    final isChannel = _isChannelChat(chat);
+
+    await _speakResponse(
+      _am
+          ? '${chat.title} ${isChannel ? 'ቻናል' : 'ቡድን'} መተው ይፈልጋሉ? ለማረጋገጥ እሺ ወይም አዎ ይበሉ። ለመሰረዝ አይ ይበሉ።'
+          : 'Do you want to leave ${isChannel ? 'the channel' : 'the group'} ${chat.title}? Say yes to confirm or no to cancel.',
+    );
+  }
+
+  Future<void> _handleLeaveChatChoice(String answer) async {
+    final normalized = answer.toLowerCase().trim();
+
+    final index = switch (normalized) {
+      '1' || 'first' || 'one' || 'አንደኛ' || 'አንድ' => 0,
+      '2' || 'second' || 'two' || 'ሁለተኛ' || 'ሁለት' => 1,
+      '3' || 'third' || 'three' || 'ሶስተኛ' || 'ሶስት' => 2,
+      _ => int.tryParse(normalized) != null ? int.parse(normalized) - 1 : -1,
+    };
+
+    if (index < 0 || index >= _pendingLeaveChoices.length) {
+      await _speakResponse(
+        _am
+            ? 'እባክዎ ከተዘረዘሩት ውስጥ የምርጫ ቁጥሩን ይናገሩ።'
+            : 'Please say a valid option number.',
+      );
+      return;
+    }
+
+    final selected = _pendingLeaveChoices[index];
+    await _askLeaveChatConfirmation(selected);
+  }
+
+  Future<void> _confirmLeaveChat(bool confirmed) async {
+    final chat = _pendingLeaveChat;
+
+    _awaitingLeaveChatConfirmation = false;
+    _pendingLeaveChat = null;
+    _awaitingLeaveChatChoice = false;
+    _pendingLeaveChoices = [];
+
+    if (!confirmed) {
+      await _speakResponse(
+        _am
+            ? 'ቡድኑን ወይም ቻናሉን መተው ተሰርዟል။'
+            : 'Leaving the group or channel was cancelled.',
+      );
+      return;
+    }
+
+    if (chat == null) return;
+
+    try {
+      await _telegramService.leaveGroupOrChannel(chat);
+
+      if (!mounted) return;
+
+      setState(() {
+        _telegramChats = _telegramService.currentChats;
+      });
+
+      await _speakResponse(
+        _am
+            ? '${chat.title} ተውተዋል።'
+            : 'You have successfully left ${chat.title}.',
+      );
+    } catch (error) {
+      await _speakResponse(
+        _am
+            ? '${chat.title} መተው አልተቻለም።'
+            : 'I could not leave ${chat.title}. Please try again.',
+      );
+    }
+  }
+
+  Future<bool> _tryHandleHomeLeaveCommand(
+    String normalizedCommand,
+  ) async {
+    const prefixes = [
+      'leave this group',
+      'leave this channel',
+      'leave group chat',
+      'leave channel chat',
+      'leave group',
+      'leave channel',
+      'leave',
+      'exit group',
+      'exit channel',
+      'exit',
+      'quit group',
+      'quit channel',
+      'ቡድን ልቀቅ',
+      'ቻናል ልቀቅ',
+      'ከቡድን ውጣ',
+      'ከቻናል ውጣ',
+      'ቡድኑን ተው',
+      'ቻናሉን ተው',
+    ];
+
+    for (final prefix in prefixes) {
+      if (normalizedCommand == prefix ||
+          normalizedCommand.startsWith('$prefix ')) {
+        final query = normalizedCommand == prefix
+            ? ''
+            : normalizedCommand.substring(prefix.length).trim();
+
+        await _handleLeaveNamedGroupOrChannel(query);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   Future<void> _handleOpenNamedChat(
     String? contactName, {
     bool startComposingMessage = false,
@@ -3544,6 +3760,15 @@ class _HomeScreenState extends State<HomeScreen> {
 
     _isProcessingResult = true;
 
+    // Keep the recognized words visible at the bottom of HomeScreen while
+    // the command is being processed and after it completes. A new recording
+    // clears this text when listening starts.
+    if (mounted) {
+      setState(() {
+        _recognizedText = text.trim();
+      });
+    }
+
     try {
       final normalizedCommand = text
           .toLowerCase()
@@ -3552,6 +3777,63 @@ class _HomeScreenState extends State<HomeScreen> {
           .replaceAll(RegExp(r'\s+'), ' ');
       final compactCommand =
           normalizedCommand.replaceAll(RegExp(r'[\s፣።፡፦,!.?;:]+'), '');
+
+      // Handle Home-screen leave-group/channel selection.
+      if (_awaitingLeaveChatChoice) {
+        await _handleLeaveChatChoice(normalizedCommand);
+        return;
+      }
+
+      // Handle explicit confirmation before leaving.
+      if (_awaitingLeaveChatConfirmation) {
+        const affirmative = {
+          'yes',
+          'yeah',
+          'yep',
+          'yup',
+          'sure',
+          'ok',
+          'okay',
+          'alright',
+          'confirm',
+          'doit',
+          'goahead',
+          'አዎ',
+          'አው',
+          'አዎን',
+          'እሺ',
+          'ትክክል',
+        };
+
+        const negative = {
+          'no',
+          'nope',
+          'nah',
+          'cancel',
+          'notnow',
+          'nothanks',
+          'አይ',
+          'አይደለም',
+          'ይቅር',
+        };
+
+        if (affirmative.contains(compactCommand)) {
+          await _confirmLeaveChat(true);
+          return;
+        }
+
+        if (negative.contains(compactCommand)) {
+          await _confirmLeaveChat(false);
+          return;
+        }
+
+        await _speakResponse(
+          _am
+              ? 'ለመተው እሺ ወይም አዎ ይበሉ። ለመሰረዝ አይ ይበሉ።'
+              : 'Please say yes to leave or no to cancel.',
+        );
+        return;
+      }
 
       // Handle voice confirmation for Telegram logout before
       // contact selection, navigation, or normal command parsing.
@@ -3650,6 +3932,10 @@ class _HomeScreenState extends State<HomeScreen> {
               ? 'ከቴሌግራም መውጣት ይፈልጋሉ? ለማረጋገጥ አዎ፣ ለመሰረዝ አይ ይበሉ።'
               : 'Do you want to log out of Telegram? Say yes to confirm or no to cancel.',
         );
+        return;
+      }
+
+      if (await _tryHandleHomeLeaveCommand(normalizedCommand)) {
         return;
       }
 

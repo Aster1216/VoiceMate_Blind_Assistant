@@ -227,6 +227,7 @@ class TdlibService {
   final Map<String, Completer<List<int>>> _pendingAddContactRequests = {};
 
   final Map<String, Completer<TelegramMessage>> _pendingSendRequests = {};
+  final Map<String, Completer<void>> _pendingLeaveRequests = {};
 
   // NEW: Tracks files currently being downloaded from Telegram.
   final Map<String, Completer<String>> _pendingFileDownloads = {};
@@ -366,6 +367,11 @@ class TdlibService {
             );
           }
 
+          final leaveCompleter = _pendingLeaveRequests.remove(extra);
+          if (leaveCompleter != null && !leaveCompleter.isCompleted) {
+            leaveCompleter.completeError(StateError(message.toString()));
+          }
+
           // NEW: Handle failed file-download requests.
           final downloadCompleter = _pendingFileDownloads.remove(extra);
 
@@ -402,6 +408,16 @@ class TdlibService {
         // disconnected because an ordinary request failed.
         _setStatus('Telegram request error: $message');
         return;
+      }
+
+      // Complete successful leaveChat requests.
+      if (type == 'ok' && json['@extra'] is String) {
+        final extra = json['@extra'] as String;
+        final completer = _pendingLeaveRequests.remove(extra);
+
+        if (completer != null && !completer.isCompleted) {
+          completer.complete();
+        }
       }
 
       // Handle ordinary Telegram chat updates.
@@ -1133,6 +1149,37 @@ class TdlibService {
       message: message,
       file: file,
       mediaName: 'sticker',
+    );
+  }
+
+  /// Downloads a received Telegram video.
+  Future<String> downloadVideo(TelegramMessage message) async {
+    if (message.contentType != 'messageVideo') {
+      throw ArgumentError('The selected message is not a video.');
+    }
+
+    final content = message.rawData['content'];
+
+    if (content is! Map) {
+      throw StateError('Video content is missing.');
+    }
+
+    final videoInfo = content['video'];
+
+    if (videoInfo is! Map) {
+      throw StateError('Telegram video information is missing.');
+    }
+
+    final file = videoInfo['video'];
+
+    if (file is! Map) {
+      throw StateError('The Telegram video file is missing.');
+    }
+
+    return _downloadTelegramFile(
+      message: message,
+      file: file,
+      mediaName: 'video',
     );
   }
 
@@ -1977,9 +2024,14 @@ class TdlibService {
       if (id != null) {
         final positions = json['positions'];
 
-        if (positions is List && positions.isNotEmpty) {
-          if (!_chatOrder.contains(id)) {
-            _chatOrder.insert(0, id);
+        if (positions is List) {
+          if (positions.isEmpty) {
+            _chatOrder.remove(id);
+            _chatCache.remove(id);
+          } else {
+            if (!_chatOrder.contains(id)) {
+              _chatOrder.insert(0, id);
+            }
           }
         }
 
@@ -2066,6 +2118,66 @@ class TdlibService {
     _setStatus('Checking two-step verification password...');
   }
 
+  Future<void> leaveGroupOrChannel(TelegramChat chat) async {
+    if (!_started || _clientId == null) {
+      throw StateError('Telegram is not connected.');
+    }
+
+    final rawType = chat.rawData['type'];
+    final type = rawType is Map
+        ? Map<String, dynamic>.from(rawType)
+        : <String, dynamic>{};
+
+    final typeName = type['@type'];
+
+    final isGroup = typeName == 'chatTypeBasicGroup' ||
+        (typeName == 'chatTypeSupergroup' && type['is_channel'] != true);
+
+    final isChannel =
+        typeName == 'chatTypeSupergroup' && type['is_channel'] == true;
+
+    if (!isGroup && !isChannel) {
+      throw StateError(
+        'This conversation is not a group or channel.',
+      );
+    }
+
+    final extra =
+        'voicemate_leave_${chat.id}_${DateTime.now().microsecondsSinceEpoch}';
+
+    final completer = Completer<void>();
+    _pendingLeaveRequests[extra] = completer;
+
+    TdPlugin.instance.tdSend(
+      _clientId!,
+      jsonEncode({
+        '@type': 'leaveChat',
+        'chat_id': chat.id,
+        '@extra': extra,
+      }),
+    );
+
+    try {
+      await completer.future.timeout(
+        const Duration(seconds: 20),
+        onTimeout: () {
+          _pendingLeaveRequests.remove(extra);
+          throw TimeoutException(
+            'Telegram did not confirm leaving this group or channel.',
+          );
+        },
+      );
+    } catch (_) {
+      _pendingLeaveRequests.remove(extra);
+      rethrow;
+    }
+
+    // Remove the successfully left group or channel from the local chat list.
+    _chatOrder.remove(chat.id);
+    _chatCache.remove(chat.id);
+    _publishChats();
+  }
+
   void dispose() {
     _receiveTimer?.cancel();
     _receiveTimer = null;
@@ -2091,6 +2203,14 @@ class TdlibService {
       }
     }
 
+    for (final completer in _pendingLeaveRequests.values) {
+      if (!completer.isCompleted) {
+        completer.completeError(
+          StateError('Telegram service was closed.'),
+        );
+      }
+    }
+
     // NEW: Stop waiting for any pending voice-file downloads.
     for (final completer in _pendingFileDownloads.values) {
       if (!completer.isCompleted) {
@@ -2104,6 +2224,7 @@ class TdlibService {
     _pendingUserRequests.clear();
     _userNameWaiters.clear();
     _pendingSendRequests.clear();
+    _pendingLeaveRequests.clear();
     _pendingFileDownloads.clear();
     _pendingHistoryRequests.clear();
     _pendingHistoryLimits.clear();
