@@ -11,6 +11,9 @@ import 'package:speech_to_text/speech_to_text.dart';
 
 import '../../core/localization/app_language.dart';
 import '../commands/application/command_processor.dart';
+import '../commands/data/ai_command_api.dart';
+
+
 import '../commands/domain/voice_command.dart';
 import '../speech/data/amharic_speech_api.dart';
 import '../telegram/data/tdlib_service.dart';
@@ -39,6 +42,9 @@ class _HomeScreenState extends State<HomeScreen> {
   final SpeechToText _speech = SpeechToText();
   final AmharicSpeechApi _amharicSpeechApi = AmharicSpeechApi();
   final CommandProcessor _commandProcessor = CommandProcessor();
+  final AiCommandApi _aiCommandApi = const AiCommandApi();
+
+  final List<Map<String, String>> _aiConversationHistory = [];
   final TdlibService _telegramService = TdlibService();
 
   static const String _amharicApiUrl =
@@ -3850,7 +3856,94 @@ class _HomeScreenState extends State<HomeScreen> {
       final navigationHandled = await _handleNaturalNavigation(text);
       if (navigationHandled) return;
 
-      final result = _commandProcessor.process(text);
+      var result = _commandProcessor.process(text);
+
+            // Layer 2: Gemini AI command understanding and natural conversation.
+      String? aiSpokenReply;
+
+      final selectedLanguage = _am ? 'am' : 'en';
+
+     
+if (result.status == CommandStatus.unknown) {
+  _setStatus(_am ? 'በመረዳት ላይ...' : 'Thinking...');
+
+  AiCommandResponse? aiResponse;
+
+  if (_aiCommandApi.isConfigured) {
+    try {
+      final contactNames = _telegramChats
+          .map((chat) => chat.title)
+          .where((title) => title.trim().isNotEmpty)
+          .take(150)
+          .toList();
+
+      aiResponse = await _aiCommandApi.understand(
+        text: text,
+        language: selectedLanguage,
+        contacts: contactNames,
+        history: _aiConversationHistory,
+      );
+    } catch (error) {
+      debugPrint('AI command understanding error: $error');
+    }
+  }
+
+  
+if (!mounted) return;
+
+if (aiResponse?.command != null) {
+  debugPrint(
+    'VOICEMATE FLUTTER AI INTENT: ${aiResponse!.command!.intent}',
+  );
+
+  result = _commandProcessor.processCommand(
+    aiResponse.command!,
+  );
+
+  debugPrint(
+    'VOICEMATE FLUTTER COMMAND STATUS: ${result.status}',
+  );
+} else {
+  debugPrint('VOICEMATE FLUTTER AI COMMAND IS NULL');
+  debugPrint('VOICEMATE FLUTTER AI REPLY: ${aiResponse?.reply}');
+
+  aiSpokenReply = aiResponse?.reply;
+}
+
+_aiConversationHistory.add({
+  'role': 'user',
+  'text': text,
+});
+
+if (aiResponse?.reply != null) {
+  _aiConversationHistory.add({
+    'role': 'assistant',
+    'text': aiResponse!.reply!,
+  });
+}
+
+if (_aiConversationHistory.length > 10) {
+  _aiConversationHistory.removeRange(
+    0,
+    _aiConversationHistory.length - 10,
+  );
+}
+
+
+  if (aiResponse?.reply != null) {
+    _aiConversationHistory.add({
+      'role': 'assistant',
+      'text': aiResponse!.reply!,
+    });
+  }
+
+  if (_aiConversationHistory.length > 10) {
+    _aiConversationHistory.removeRange(
+      0,
+      _aiConversationHistory.length - 10,
+    );
+  }
+}
 
       if (result.command != null) {
         final language = result.command!.sourceLanguage;
@@ -3920,11 +4013,17 @@ class _HomeScreenState extends State<HomeScreen> {
 
       switch (result.status) {
         case CommandStatus.unknown:
-          _setStatus(
-            _responseLanguage == 'am'
-                ? 'ትእዛዙን አልተረዳሁም። እባክዎ እንደገና ይሞክሩ።'
-                : 'I did not understand that command. Please try again.',
-          );
+          if (aiSpokenReply != null) {
+            _responseLanguage = _am ? 'am' : 'en';
+            _setStatus(aiSpokenReply);
+            await _speakResponse(aiSpokenReply);
+          } else {
+            _setStatus(
+              _responseLanguage == 'am'
+                  ? 'ትእዛዙን አልተረዳሁም። እባክዎ እንደገና ይሞክሩ።'
+                  : 'I did not understand that command. Please try again.',
+            );
+          }
           break;
 
         case CommandStatus.invalid:
@@ -3970,6 +4069,18 @@ class _HomeScreenState extends State<HomeScreen> {
 
         _setStatus(response);
         await _speakResponse(response);
+        break;
+      case VoiceIntent.connectTelegram:
+        _pendingNavigationPage = null;
+        _openTelegramLogin();
+        return;
+
+      case VoiceIntent.disconnectTelegram:
+        _setStatus(
+        _responseLanguage == 'am'
+        ? 'የቴሌግራም መውጫ ባህሪ ገና አልተገናኘም።'
+        : 'Telegram logout is not integrated yet.',
+        );
         break;
 
       case VoiceIntent.help:

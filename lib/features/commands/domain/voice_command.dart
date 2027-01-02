@@ -1,4 +1,7 @@
+
 enum VoiceIntent {
+  connectTelegram,
+  disconnectTelegram,
   sendMessage,
   readMessages,
   readUnreadMessages,
@@ -16,6 +19,7 @@ enum VoiceIntent {
   goHome,
   unknown,
 }
+
 
 /// Language-independent result returned by the command parser.
 /// The app must validate this object before calling Telegram.

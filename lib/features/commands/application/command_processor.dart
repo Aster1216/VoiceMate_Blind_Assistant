@@ -34,7 +34,12 @@ class CommandProcessor {
   /// Parses and validates recognized speech.
   CommandProcessingResult process(String recognizedText) {
     final command = _parser.parse(recognizedText);
+    return processCommand(command);
+  }
 
+  /// Validates an already-parsed [VoiceCommand] (for example, from the AI
+  /// fallback endpoint) using the exact same safety and confirmation rules.
+  CommandProcessingResult processCommand(VoiceCommand command) {
     if (command.intent == VoiceIntent.unknown) {
       return const CommandProcessingResult(
         status: CommandStatus.unknown,
