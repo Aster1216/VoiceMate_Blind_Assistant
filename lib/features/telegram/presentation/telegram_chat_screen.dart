@@ -12,6 +12,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:record/record.dart';
 import 'package:speech_to_text/speech_to_text.dart';
+import 'package:video_player/video_player.dart';
 
 import '../../../core/localization/app_language.dart';
 import '../../speech/data/amharic_speech_api.dart';
@@ -68,6 +69,8 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
 
   final Map<int, String> _mediaErrors = <int, String>{};
 
+  final Set<int> _approvedVideoMessageIds = {};
+
   List<LocaleName> _availableLocales = [];
   bool _speechAvailable = false;
   bool _isListening = false;
@@ -96,6 +99,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   bool _autoReadStarted = false;
   bool _isComposingVoiceMessage = false;
   bool _awaitingSendConfirmation = false;
+  bool _awaitingLeaveChatConfirmation = false;
   bool _isSendingMessage = false;
   String _pendingDraft = '';
   TelegramMessage? _replyToMessage;
@@ -469,8 +473,14 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
   bool _isSticker(TelegramMessage message) =>
       message.contentType == 'messageSticker';
 
+  bool _isVideo(TelegramMessage message) =>
+      message.contentType == 'messageVideo';
+
   bool _isSupportedVisualMedia(TelegramMessage message) =>
-      _isPhoto(message) || _isAnimation(message) || _isSticker(message);
+      _isPhoto(message) ||
+      _isAnimation(message) ||
+      _isSticker(message) ||
+      _isVideo(message);
 
   Future<String> _extractPhotoText(String path) async {
     // First try Amharic + English together.
@@ -521,6 +531,8 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
         path = await widget.service.downloadAnimation(message);
       } else if (_isSticker(message)) {
         path = await widget.service.downloadSticker(message);
+      } else if (_isVideo(message)) {
+        path = await widget.service.downloadVideo(message);
       } else {
         return null;
       }
@@ -620,6 +632,12 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           : 'A photo was received, but no readable text was detected.';
     }
 
+    if (_isVideo(message)) {
+      return _am
+          ? 'የቪዲዮ መልዕክት ደርሷል። ለማጫወት ፈቃድ ይጠየቃል።'
+          : 'A video message was received. Permission is required before playing it.';
+    }
+
     // Preserve ordinary text messages, including emojis.
     if (text.isNotEmpty) return text;
 
@@ -661,6 +679,15 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
             child: Text(
               _am ? 'ሚዲያውን መጫን አልተቻለም።' : 'Could not load this media.',
             ),
+          );
+        }
+
+        if (_isVideo(message)) {
+          return _TelegramVideoPlayer(
+            path: path,
+            isAmharic: _am,
+            playbackApproved:
+                _approvedVideoMessageIds.contains(message.id),
           );
         }
 
@@ -1216,6 +1243,41 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
       return;
     }
 
+    if (!message.isOutgoing && _isVideo(message)) {
+      final sender = message.senderName.trim().isNotEmpty
+          ? message.senderName.trim()
+          : widget.chat.title;
+
+      final prompt = _am
+          ? 'ከ $sender የቪዲዮ መልዕክት ደርሶዎታል። '
+              'ማጫወት ይፈልጋሉ? አዎ ወይም አይ ይበሉ።'
+          : '$sender sent you a video. '
+              'Would you like me to play it? Say yes or no.';
+
+      setState(() {
+        _isSpeaking = false;
+        _awaitingNotificationVoicePlaybackChoice = true;
+        _pendingIncomingVoiceMessage = message;
+        _awaitingIncomingVoiceReply = true;
+        _voiceStatus = prompt;
+      });
+
+      await _speakAutomatically(prompt);
+
+      if (!mounted ||
+          !_awaitingNotificationVoicePlaybackChoice) {
+        return;
+      }
+
+      final instruction = _am
+          ? 'በውይይቱ ላይ የትም ቦታ ይንኩና አዎ ወይም አይ ይበሉ።'
+          : 'Tap anywhere in the conversation, then say yes or no.';
+
+      setState(() => _voiceStatus = instruction);
+      await _speakAutomatically(instruction);
+      return;
+    }
+
     // Normal text notification.
     final content = await _getMessageContentForSpeech(message);
     final dateTimeSpeech = _notificationDateTimeSpeech(message.date);
@@ -1750,6 +1812,19 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     return english.contains(value) || amharic.contains(compact);
   }
 
+  bool _isCurrentChatGroupOrChannel() {
+    final rawType = widget.chat.rawData['type'];
+
+    if (rawType is! Map) return false;
+
+    final type = Map<String, dynamic>.from(rawType);
+    final typeName = type['@type'];
+
+    return typeName == 'chatTypeBasicGroup' ||
+        (typeName == 'chatTypeSupergroup' &&
+            (type['is_channel'] == true || type['is_channel'] == false));
+  }
+
   Future<void> _handleVoiceCommand(String spokenText) async {
     final text = spokenText.trim();
     if (text.isEmpty ||
@@ -1863,17 +1938,32 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           });
 
           if (yes) {
-            final response =
-                _am ? 'የድምፅ መልዕክቱን እያጫወትኩ ነው።' : 'Playing the voice message.';
+            if (_isVideo(selectedMessage)) {
+              final response = _am
+                  ? 'ቪዲዮውን እያጫወትኩ ነው።'
+                  : 'Playing the video.';
 
-            setState(() => _voiceStatus = response);
-            await _speakAutomatically(response);
+              setState(() {
+                _approvedVideoMessageIds.add(selectedMessage.id);
+                _voiceStatus = response;
+              });
 
-            // Play the exact notification voice message.
-            if (!mounted) return;
-            await _playVoiceMessage(selectedMessage);
+              await _speakAutomatically(response);
+            } else {
+              final response = _am
+                  ? 'የድምፅ መልዕክቱን እያጫወትኩ ነው።'
+                  : 'Playing the voice message.';
+
+              setState(() => _voiceStatus = response);
+              await _speakAutomatically(response);
+
+              if (!mounted) return;
+              await _playVoiceMessage(selectedMessage);
+            }
           } else {
-            final response = _am ? 'እሺ። አላጫውተውም።' : 'Okay. I will not play it.';
+            final response = _am
+                ? 'እሺ። አላጫውተውም።'
+                : 'Okay. I will not play it.';
 
             setState(() => _voiceStatus = response);
             await _speakAutomatically(response);
@@ -1959,13 +2049,24 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           if (yes) {
             await _speech.stop();
 
-            final response =
-                _am ? 'የድምፅ መልዕክቱን እያጫወትኩ ነው።' : 'Playing the voice message.';
+            if (_isVideo(selectedMessage)) {
+              setState(() {
+                _approvedVideoMessageIds.add(selectedMessage.id);
+                _voiceStatus = _am
+                    ? 'ቪዲዮውን እያጫወትኩ ነው።'
+                    : 'Playing the video.';
+              });
 
-            setState(() => _voiceStatus = response);
-            await _speakAutomatically(response);
+              await _speakAutomatically(_voiceStatus);
+            } else {
+              final response = _am
+                  ? 'የድምፅ መልዕክቱን እያጫወትኩ ነው።'
+                  : 'Playing the voice message.';
 
-            if (mounted) {
+              setState(() => _voiceStatus = response);
+              await _speakAutomatically(response);
+
+              if (!mounted) return;
               await _playVoiceMessage(selectedMessage);
             }
           } else {
@@ -2018,6 +2119,99 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           await _speakAutomatically(instruction);
         }
 
+        return;
+      }
+
+      // ------------------------------------------------------------
+      // LEAVE GROUP OR CHANNEL — ALWAYS REQUIRE CONFIRMATION
+      // ------------------------------------------------------------
+      if (_awaitingLeaveChatConfirmation) {
+        final yes = _isAffirmativeVoiceAnswer(value, compact);
+        final no = _isNegativeVoiceAnswer(value, compact);
+
+        if (no) {
+          setState(() {
+            _awaitingLeaveChatConfirmation = false;
+            _voiceStatus = _am
+                ? 'ከቡድኑ ወይም ከቻናሉ የመውጣት ጥያቄ ተሰርዟል።'
+                : 'Leaving the group or channel was cancelled.';
+          });
+          await _speakAutomatically(_voiceStatus);
+          return;
+        }
+
+        if (!yes) {
+          final prompt = _am
+              ? 'እባክዎ አዎ ወይም አይ ይበሉ።'
+              : 'Please say yes to leave, or no to cancel.';
+          setState(() => _voiceStatus = prompt);
+          await _speakAutomatically(prompt);
+          return;
+        }
+
+        setState(() {
+          _awaitingLeaveChatConfirmation = false;
+          _voiceStatus =
+              _am ? 'ከውይይቱ በመውጣት ላይ...' : 'Leaving the group or channel...';
+        });
+
+        await _stopReading();
+
+        try {
+          await widget.service.leaveGroupOrChannel(widget.chat);
+
+          if (!mounted) return;
+
+          final success = _am
+              ? 'ከ${widget.chat.title} ቡድን ወይም ቻናል ወጥተዋል።'
+              : 'You have left ${widget.chat.title}.';
+          await _speakAutomatically(success);
+
+          if (!mounted) return;
+          Navigator.of(context).pop('leftChat');
+        } catch (error) {
+          if (!mounted) return;
+
+          final failure = _am
+              ? 'ከቡድኑ ወይም ከቻናሉ መውጣት አልተቻለም።'
+              : 'I could not leave this group or channel. Please try again.';
+          setState(() => _voiceStatus = failure);
+          await _speakAutomatically(failure);
+          debugPrint('VOICEMATE: Leave chat failed: $error');
+        }
+        return;
+      }
+
+      final leaveCommand = value == 'leave' ||
+          value == 'leave group' ||
+          value == 'leave this group' ||
+          value == 'leave channel' ||
+          value == 'leave this channel' ||
+          value == 'leave group chat' ||
+          value == 'leave this chat' ||
+          compact.contains('ቡድኑንልቀቅ') ||
+          compact.contains('ቻናሉንልቀቅ') ||
+          compact.contains('ከቡድኑውጣ') ||
+          compact.contains('ከቻናሉውጣ');
+
+      if (leaveCommand) {
+        if (!_isCurrentChatGroupOrChannel()) {
+          final message = _am
+              ? 'ይህ የግል ውይይት ነው። ከቡድን ወይም ከቻናል ብቻ መውጣት ይቻላል።'
+              : 'This is a private conversation. You can only leave a group or channel.';
+          setState(() => _voiceStatus = message);
+          await _speakAutomatically(message);
+          return;
+        }
+
+        final prompt = _am
+            ? 'ከ${widget.chat.title} መውጣት ይፈልጋሉ? እርግጠኛ ከሆኑ አዎ፣ ለመሰረዝ አይ ይበሉ።'
+            : 'Are you sure you want to leave ${widget.chat.title}? Say yes to confirm or no to cancel.';
+        setState(() {
+          _awaitingLeaveChatConfirmation = true;
+          _voiceStatus = prompt;
+        });
+        await _speakAutomatically(prompt);
         return;
       }
 
@@ -3158,5 +3352,172 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
     unawaited(_textRecognizer.close());
 
     super.dispose();
+  }
+}
+
+class _TelegramVideoPlayer extends StatefulWidget {
+  const _TelegramVideoPlayer({
+    required this.path,
+    required this.isAmharic,
+    this.playbackApproved = false,
+  });
+
+  final String path;
+  final bool isAmharic;
+  final bool playbackApproved;
+
+  @override
+  State<_TelegramVideoPlayer> createState() => _TelegramVideoPlayerState();
+}
+
+class _TelegramVideoPlayerState extends State<_TelegramVideoPlayer> {
+  late final VideoPlayerController _controller;
+  late final Future<void> _initializeVideo;
+
+  bool _playbackApproved = false;
+
+  @override
+  void initState() {
+    super.initState();
+
+    _controller = VideoPlayerController.file(File(widget.path));
+    _initializeVideo = _controller.initialize();
+
+    if (widget.playbackApproved) {
+      _playAfterVoiceApproval();
+    }
+  }
+
+  @override
+  void didUpdateWidget(covariant _TelegramVideoPlayer oldWidget) {
+    super.didUpdateWidget(oldWidget);
+
+    if (!oldWidget.playbackApproved &&
+        widget.playbackApproved) {
+      _playAfterVoiceApproval();
+    }
+  }
+
+  Future<void> _playAfterVoiceApproval() async {
+    try {
+      await _initializeVideo;
+
+      if (!mounted || !_controller.value.isInitialized) {
+        return;
+      }
+
+      _playbackApproved = true;
+      await _controller.play();
+
+      if (mounted) setState(() {});
+    } catch (error) {
+      debugPrint('VOICEMATE: Video playback failed: $error');
+    }
+  }
+
+  @override
+  void dispose() {
+    _controller.dispose();
+    super.dispose();
+  }
+
+  Future<void> _togglePlayback() async {
+    if (!_playbackApproved) {
+      final approved = await showDialog<bool>(
+        context: context,
+        builder: (dialogContext) => AlertDialog(
+          title: Text(
+            widget.isAmharic ? 'ቪዲዮ ማጫወት' : 'Play video',
+          ),
+          content: Text(
+            widget.isAmharic
+                ? 'ይህን ቪዲዮ ማጫወት ይፈልጋሉ?'
+                : 'Would you like to play this video?',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: Text(
+                widget.isAmharic ? 'አይ' : 'No',
+              ),
+            ),
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: Text(
+                widget.isAmharic ? 'አዎ' : 'Yes',
+              ),
+            ),
+          ],
+        ),
+      );
+
+      if (approved != true || !mounted) return;
+      _playbackApproved = true;
+    }
+
+    if (_controller.value.isPlaying) {
+      await _controller.pause();
+    } else {
+      await _controller.play();
+    }
+
+    if (mounted) setState(() {});
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return FutureBuilder<void>(
+      future: _initializeVideo,
+      builder: (context, snapshot) {
+        if (snapshot.connectionState == ConnectionState.waiting) {
+          return const Padding(
+            padding: EdgeInsets.all(16),
+            child: Center(
+              child: CircularProgressIndicator(),
+            ),
+          );
+        }
+
+        if (snapshot.hasError || !_controller.value.isInitialized) {
+          return Text(
+            widget.isAmharic
+                ? 'ቪዲዮውን መክፈት አልተቻለም።'
+                : 'Could not open this video.',
+          );
+        }
+
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            ClipRRect(
+              borderRadius: BorderRadius.circular(10),
+              child: AspectRatio(
+                aspectRatio: _controller.value.aspectRatio,
+                child: VideoPlayer(_controller),
+              ),
+            ),
+            Row(
+              children: [
+                IconButton(
+                  tooltip: _controller.value.isPlaying
+                      ? (widget.isAmharic ? 'ለአፍታ አቁም' : 'Pause video')
+                      : (widget.isAmharic ? 'ቪዲዮ አጫውት' : 'Play video'),
+                  onPressed: _togglePlayback,
+                  icon: Icon(
+                    _controller.value.isPlaying
+                        ? Icons.pause_circle
+                        : Icons.play_circle,
+                    size: 38,
+                  ),
+                ),
+                Text(
+                  widget.isAmharic ? 'ቪዲዮ ማጫወት' : 'Play video',
+                ),
+              ],
+            ),
+          ],
+        );
+      },
+    );
   }
 }

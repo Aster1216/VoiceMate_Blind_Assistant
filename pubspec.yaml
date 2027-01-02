@@ -22,6 +22,7 @@ dependencies:
   record: ^7.2.0
   speech_to_text: ^7.5.0
   tesseract_ocr: ^0.6.0
+  video_player: ^2.14.1
 
 dev_dependencies:
   flutter_test:
