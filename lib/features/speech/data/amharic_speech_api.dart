@@ -72,6 +72,7 @@ class AmharicSpeechApi {
         'POST',
         Uri.parse('$_baseUrl/transcribe'),
       );
+      request.headers['ngrok-skip-browser-warning'] = 'true';
 
       request.files.add(
         await http.MultipartFile.fromPath(

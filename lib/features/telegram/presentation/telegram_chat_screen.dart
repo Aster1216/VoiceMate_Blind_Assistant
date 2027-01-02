@@ -317,6 +317,7 @@ class _TelegramChatScreenState extends State<TelegramChatScreen> {
           headers: {
             'Content-Type': 'application/json; charset=utf-8',
             'Accept': 'audio/mpeg',
+            'ngrok-skip-browser-warning': 'true',
           },
           body: utf8.encode(jsonEncode({'text': text})),
         )
